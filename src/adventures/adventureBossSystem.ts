@@ -25,13 +25,13 @@ export const ADVENTURE_BOSS_ARCHETYPES: Record<
   berserker_titan: {
     id: 'berserker_titan',
     titleRu: 'Берсерк-Титан',
-    roleBadgeRu: 'Частые атаки и сплеш',
+    roleBadgeRu: 'Мощные удары и сплеш',
     primaryColor: '#7c2d12',
     secondaryColor: '#ea580c',
     accentColor: '#facc15',
-    baseSpeed: 6.4,
+    baseSpeed: 4.8,
     baseMeleeDamage: 30,
-    meleeRange: 5.4,
+    meleeRange: 5.2,
   },
   artillery_leviathan: {
     id: 'artillery_leviathan',
@@ -40,9 +40,9 @@ export const ADVENTURE_BOSS_ARCHETYPES: Record<
     primaryColor: '#1e3a5f',
     secondaryColor: '#0284c7',
     accentColor: '#38bdf8',
-    baseSpeed: 5.0,
+    baseSpeed: 4.1,
     baseMeleeDamage: 34,
-    meleeRange: 5.6,
+    meleeRange: 5.4,
   },
   crystal_overlord: {
     id: 'crystal_overlord',
@@ -51,9 +51,9 @@ export const ADVENTURE_BOSS_ARCHETYPES: Record<
     primaryColor: '#312e81',
     secondaryColor: '#6366f1',
     accentColor: '#22d3ee',
-    baseSpeed: 5.4,
+    baseSpeed: 4.4,
     baseMeleeDamage: 28,
-    meleeRange: 5.4,
+    meleeRange: 5.2,
   },
   reaper_predator: {
     id: 'reaper_predator',
@@ -62,11 +62,42 @@ export const ADVENTURE_BOSS_ARCHETYPES: Record<
     primaryColor: '#14532d',
     secondaryColor: '#16a34a',
     accentColor: '#a3e635',
-    baseSpeed: 7.4,
+    baseSpeed: 5.0,
     baseMeleeDamage: 26,
-    meleeRange: 5.0,
+    meleeRange: 4.9,
   },
 };
+
+export const BOSS_MAX_SPRINT_SPEED_RATIO = 0.8;
+export const BOSS_MIN_MELEE_INTERVAL_SEC = 1.45;
+export const BOSS_CHARGE_MAX_DURATION_SEC = 0.75;
+export const BOSS_CHARGE_COOLDOWN_SEC = 7.0;
+export const BOSS_TELEPORT_COOLDOWN_SEC = 7.5;
+export const BOSS_SHADOW_TELEGRAPH_SEC = 0.9;
+export const BOSS_POST_STRIKE_RECOVERY_SEC = 1.2;
+
+/**
+ * Computes fair boss chase speed, strictly capped to <= 80% (78-82% band) of the hero's sprint speed
+ * so the player can always kite and break distance with sprint, dash, or wing flight.
+ */
+export function computeBossChaseSpeed(
+  archetype: AdventureBossArchetypeId,
+  phase: 1 | 2 | 3,
+  playerSprintSpeed = 6.2,
+  enrageSpeedMult = 1.0
+): number {
+  const meta = ADVENTURE_BOSS_ARCHETYPES[archetype];
+  const phaseMult =
+    archetype === 'berserker_titan' && phase >= 2
+      ? 1.12
+      : phase === 3
+        ? 1.08
+        : 1.0;
+  const safeSprint = Math.max(3.6, Number.isFinite(playerSprintSpeed) ? playerSprintSpeed : 6.2);
+  const hardCap = safeSprint * BOSS_MAX_SPRINT_SPEED_RATIO;
+  const desired = meta.baseSpeed * phaseMult * Math.max(1.0, Math.min(1.25, enrageSpeedMult));
+  return Math.min(desired, hardCap);
+}
 
 const ARCHETYPE_ORDER: AdventureBossArchetypeId[] = [
   'berserker_titan',
@@ -239,6 +270,12 @@ export interface AdventureBossRuntime {
   comboCount: number;
   specialCd: number;
   secondaryCd: number;
+  /** Mandatory recovery pause (0.9-1.3s) after melee, charge, or ambush strikes so boss cannot stick to hero */
+  attackRecoveryTimer: number;
+  /** Cooldown between rush/charge attacks (min 7.0s) */
+  chargeCd: number;
+  /** Cooldown between shadow/reaper teleports (min 7.5s) */
+  teleportCd: number;
   leapTimer: number;
   leapPeakY: number;
   chargeDirX: number;
@@ -301,10 +338,13 @@ export function createAdventureBossRuntime(params: {
     meleeDamageReduction: 0,
     castHint: null,
     castHintTimer: 0,
-    meleeCd: 1.2,
+    meleeCd: 1.5,
     comboCount: 0,
     specialCd: 3.4,
     secondaryCd: 6.2,
+    attackRecoveryTimer: 0,
+    chargeCd: 4.5,
+    teleportCd: 5.5,
     leapTimer: 0,
     leapPeakY: 0,
     chargeDirX: 0,
@@ -401,6 +441,11 @@ export interface BossStepEvents {
   toastMessage?: string;
 }
 
+export interface BossStepOptions {
+  playerSprintSpeed?: number;
+  enrageSpeedMult?: number;
+}
+
 /**
  * Pure deterministic AI & combat step for all 4 adventure boss archetypes.
  */
@@ -411,7 +456,8 @@ export function stepAdventureBoss(
   difficulty: number,
   arenaRadius: number,
   sampleGroundY: (x: number, z: number, refY?: number) => number,
-  rng: () => number
+  rng: () => number,
+  options?: BossStepOptions
 ): BossStepEvents {
   const events: BossStepEvents = {
     meleeHits: [],
@@ -424,16 +470,20 @@ export function stepAdventureBoss(
   const meta = ADVENTURE_BOSS_ARCHETYPES[boss.archetype];
   const clampedDiff = Math.max(1, Math.min(10, difficulty));
   const diffMult = 0.72 + (clampedDiff - 1) * 0.11;
-  const diffCdScale = Math.max(0.88, 1.24 - (clampedDiff - 1) * 0.08);
-  const speedBonus =
-    boss.archetype === 'berserker_titan' && boss.phase >= 2 ? 1.4 : boss.phase === 3 ? 1.2 : 1.0;
+  const diffCdScale = Math.max(0.92, 1.2 - (clampedDiff - 1) * 0.06);
+  const chaseSpeed = computeBossChaseSpeed(
+    boss.archetype,
+    boss.phase,
+    options?.playerSprintSpeed ?? 6.2,
+    options?.enrageSpeedMult ?? 1.0
+  );
   const cdFactor =
     (boss.archetype === 'berserker_titan' && boss.phase >= 2
-      ? 0.72
+      ? 0.85
       : boss.archetype === 'reaper_predator' && boss.phase === 3
-        ? 0.68
+        ? 0.85
         : boss.phase === 3
-          ? 0.82
+          ? 0.88
           : 1.0) * diffCdScale;
 
   boss.hitFlash = Math.max(0, boss.hitFlash - dt);
@@ -444,32 +494,51 @@ export function stepAdventureBoss(
   boss.meleeCd = Math.max(0, boss.meleeCd - dt);
   boss.specialCd = Math.max(0, boss.specialCd - dt);
   boss.secondaryCd = Math.max(0, boss.secondaryCd - dt);
+  boss.attackRecoveryTimer = Math.max(0, boss.attackRecoveryTimer - dt);
+  boss.chargeCd = Math.max(0, boss.chargeCd - dt);
+  boss.teleportCd = Math.max(0, boss.teleportCd - dt);
 
   const dx = target.x - boss.x;
   const dz = target.z - boss.z;
   const dist = Math.hypot(dx, dz) || 0.001;
-  boss.yaw = Math.atan2(dx, dz);
+  if (boss.attackRecoveryTimer <= 0.35) {
+    boss.yaw = Math.atan2(dx, dz);
+  }
 
-  // Active dash charge movement
+  // Active dash charge movement (capped <= 0.75s, easily broken by flying/dashing, ends in 1.3s recovery!)
   if (boss.chargeTimer > 0) {
     boss.chargeTimer = Math.max(0, boss.chargeTimer - dt);
-    const chargeSpeed = 22.5;
+    const chargeSpeed = Math.min(14.5, Math.max(9.5, (options?.playerSprintSpeed ?? 6.2) * 1.95));
     boss.x += boss.chargeDirX * chargeSpeed * dt;
     boss.z += boss.chargeDirZ * chargeSpeed * dt;
     const rNow = Math.hypot(boss.x, boss.z);
     if (rNow > arenaRadius - 7) {
       boss.x = (boss.x / rNow) * (arenaRadius - 7);
       boss.z = (boss.z / rNow) * (arenaRadius - 7);
+      boss.chargeTimer = 0;
+      boss.attackRecoveryTimer = 1.3;
     }
     boss.y = sampleGroundY(boss.x, boss.z, boss.y);
-    if (Math.hypot(target.x - boss.x, target.z - boss.z) < 4.4 && target.y < boss.y + 3.2) {
+
+    const distAfterCharge = Math.hypot(target.x - boss.x, target.z - boss.z);
+    const targetFlewClear = target.y > boss.y + 2.6;
+    if (targetFlewClear) {
+      // Hero lifted off on wings — break charge cleanly with recovery window!
+      boss.chargeTimer = 0;
+      boss.attackRecoveryTimer = 1.3;
+    } else if (distAfterCharge < 3.9 && Math.abs(target.y - boss.y) < 2.6) {
       events.meleeHits.push({
         targetId: target.id,
-        damage: Math.round(meta.baseMeleeDamage * 1.15 * diffMult),
-        stunSec: 1.25,
+        damage: Math.round(meta.baseMeleeDamage * 1.1 * diffMult),
+        stunSec: 0.9,
         knockback: 9,
       });
       boss.chargeTimer = 0;
+      boss.attackRecoveryTimer = 1.3;
+      boss.meleeCd = Math.max(boss.meleeCd, 1.8);
+    } else if (boss.chargeTimer <= 0) {
+      // Charge finished without grabbing — pause 1.3s to recover!
+      boss.attackRecoveryTimer = 1.3;
     }
   } else if (boss.leapTimer > 0) {
     // Airborne leap animation
@@ -477,8 +546,14 @@ export function stepAdventureBoss(
     const ground = sampleGroundY(boss.x, boss.z, boss.y);
     const tNorm = 1 - boss.leapTimer / 1.15;
     boss.y = ground + Math.sin(Math.max(0, Math.min(1, tNorm)) * Math.PI) * boss.leapPeakY;
+    if (boss.leapTimer <= 0) {
+      boss.attackRecoveryTimer = Math.max(boss.attackRecoveryTimer, 1.0);
+    }
+  } else if (boss.attackRecoveryTimer > 0) {
+    // Post-attack recovery pause: boss stands ground so hero can kite, heal, or reposition!
+    boss.y = sampleGroundY(boss.x, boss.z, boss.y);
   } else {
-    // Archetype positioning
+    // Archetype positioning (strictly capped <= 80% of hero sprint speed; never hugs inside hero hitbox)
     const holdRangedDistance =
       boss.archetype === 'artillery_leviathan' && boss.phase === 2;
     if (holdRangedDistance) {
@@ -487,13 +562,14 @@ export function stepAdventureBoss(
       const cz = boss.homeZ - boss.z;
       const cDist = Math.hypot(cx, cz);
       if (cDist > 2.2) {
-        const move = Math.min(cDist, meta.baseSpeed * 1.35 * dt);
+        const move = Math.min(cDist, chaseSpeed * dt);
         boss.x += (cx / cDist) * move;
         boss.z += (cz / cDist) * move;
       }
       boss.y = sampleGroundY(boss.x, boss.z, boss.y);
-    } else if (dist > meta.meleeRange - 0.8) {
-      const move = Math.min(dist - (meta.meleeRange - 1.1), meta.baseSpeed * speedBonus * dt);
+    } else if (dist > meta.meleeRange - 0.1) {
+      const stopMargin = meta.meleeRange - 0.25;
+      const move = Math.min(Math.max(0, dist - stopMargin), chaseSpeed * dt);
       boss.x += (dx / dist) * move;
       boss.z += (dz / dist) * move;
       boss.y = sampleGroundY(boss.x, boss.z, boss.y);
@@ -531,34 +607,44 @@ export function stepAdventureBoss(
   }
 
   // Basic melee attacks when close (except Artillery Phase 2 ranged barrage mode)
+  // Always enforces >= 1.45s interval + 0.95-1.2s post-attack recovery pause so bosses never stick!
   if (
+    boss.attackRecoveryTimer <= 0 &&
     boss.meleeCd <= 0 &&
     boss.chargeTimer <= 0 &&
     boss.leapTimer <= 0 &&
-    dist <= meta.meleeRange + 0.6 &&
+    dist <= meta.meleeRange + 0.35 &&
+    Math.abs(target.y - boss.y) < 3.4 &&
     !(boss.archetype === 'artillery_leviathan' && boss.phase === 2)
   ) {
     const meleeDmg = Math.round(meta.baseMeleeDamage * diffMult);
-    const kb = boss.archetype === 'artillery_leviathan' ? 11 : 4.5;
+    const kb = boss.archetype === 'artillery_leviathan' ? 11 : 5.5;
     events.meleeHits.push({ targetId: target.id, damage: meleeDmg, stunSec: 0, knockback: kb });
 
     if (boss.archetype === 'berserker_titan') {
-      boss.comboCount = (boss.comboCount + 1) % 3;
-      // Fast 2-3 hit combo, brief pause after 3rd hit
-      boss.meleeCd = (boss.comboCount === 0 ? 1.55 : 0.48) * cdFactor;
+      boss.comboCount = (boss.comboCount + 1) % 2;
+      boss.meleeCd = Math.max(BOSS_MIN_MELEE_INTERVAL_SEC, (boss.comboCount === 0 ? 1.9 : 1.5) * cdFactor);
+      boss.attackRecoveryTimer = 1.1;
     } else if (boss.archetype === 'reaper_predator') {
       boss.comboCount = (boss.comboCount + 1) % 2;
-      boss.meleeCd = (boss.comboCount === 0 ? 1.15 : 0.42) * cdFactor;
+      boss.meleeCd = Math.max(BOSS_MIN_MELEE_INTERVAL_SEC, (boss.comboCount === 0 ? 1.85 : 1.48) * cdFactor);
+      boss.attackRecoveryTimer = 0.95;
     } else {
-      boss.meleeCd = 1.65 * cdFactor;
+      boss.meleeCd = Math.max(BOSS_MIN_MELEE_INTERVAL_SEC, 1.85 * cdFactor);
+      boss.attackRecoveryTimer = 1.15;
     }
   }
 
-  // Special & archetype phase abilities with fair 1.0-1.3s telegraphs!
-  if (boss.specialCd <= 0 && boss.chargeTimer <= 0 && boss.leapTimer <= 0) {
+  // Special & archetype phase abilities with fair 0.9-1.3s telegraphs!
+  if (
+    boss.attackRecoveryTimer <= 0 &&
+    boss.specialCd <= 0 &&
+    boss.chargeTimer <= 0 &&
+    boss.leapTimer <= 0
+  ) {
     if (boss.archetype === 'berserker_titan') {
       if (boss.phase === 3 && boss.secondaryCd <= 0) {
-        // Phase 3: Jump up + double splash shockwave across arena every 6s
+        // Phase 3: Jump up + double splash shockwave across arena every 6.5s
         boss.leapTimer = 1.15;
         boss.leapPeakY = 7.5;
         boss.castHint = '⚠ Двойной сплеш-прыжок!';
@@ -577,31 +663,32 @@ export function stepAdventureBoss(
           ringOuterRadius: 18,
           ringSpeed: 13.5,
         });
-        boss.secondaryCd = 6.0;
-        boss.specialCd = 3.2;
-      } else if (boss.phase >= 2 && dist > 6.5 && rng() < 0.55) {
-        // Phase 2+: Rapid dash charge with 1.2s stun
-        boss.castHint = '⚡ Оглушающий рывок!';
-        boss.castHintTimer = 1.8;
+        boss.secondaryCd = 6.5;
+        boss.specialCd = 3.8;
+      } else if (boss.phase >= 2 && boss.chargeCd <= 0 && dist > 6.5 && rng() < 0.55) {
+        // Phase 2+: Short rush (<=0.75s, 7.0s cooldown, ends in 1.3s recovery pause!)
+        boss.castHint = '⚡ Рывок клешней (7с откат)! Уходите в сторону или взлетайте!';
+        boss.castHintTimer = 2.0;
         const aimX = dx / dist;
         const aimZ = dz / dist;
         boss.chargeDirX = aimX;
         boss.chargeDirZ = aimZ;
         pushTelegraph({
           kind: 'stun',
-          x: boss.x + aimX * Math.min(12, dist),
-          y: sampleGroundY(boss.x + aimX * Math.min(12, dist), boss.z + aimZ * Math.min(12, dist), boss.y),
-          z: boss.z + aimZ * Math.min(12, dist),
-          radius: 4.5,
+          x: boss.x + aimX * Math.min(10, dist),
+          y: sampleGroundY(boss.x + aimX * Math.min(10, dist), boss.z + aimZ * Math.min(10, dist), boss.y),
+          z: boss.z + aimZ * Math.min(10, dist),
+          radius: 4.4,
           duration: 1.05,
-          damage: Math.round(32 * diffMult),
-          stunSec: 1.25,
+          damage: Math.round(30 * diffMult),
+          stunSec: 1.0,
           knockback: 8,
         });
-        boss.chargeTimer = 0.65;
-        boss.specialCd = 4.0 * cdFactor;
+        boss.chargeTimer = BOSS_CHARGE_MAX_DURATION_SEC;
+        boss.chargeCd = BOSS_CHARGE_COOLDOWN_SEC;
+        boss.specialCd = 4.6 * cdFactor;
       } else {
-        // Phase 1+: Ground slam splash (radius 7m)
+        // Phase 1+: Ground slam splash (radius 7m) + brief recovery
         boss.castHint = '⚠ Сплеш-удар (7м)!';
         boss.castHintTimer = 1.7;
         pushTelegraph({
@@ -615,7 +702,8 @@ export function stepAdventureBoss(
           stunSec: 0,
           knockback: 7,
         });
-        boss.specialCd = 4.2 * cdFactor;
+        boss.attackRecoveryTimer = 0.95;
+        boss.specialCd = 4.6 * cdFactor;
       }
     } else if (boss.archetype === 'artillery_leviathan') {
       if (boss.phase === 1) {
@@ -841,29 +929,32 @@ export function stepAdventureBoss(
         }
         boss.secondaryCd = 5.6;
         boss.specialCd = 3.0;
-      } else if (boss.phase === 3) {
-        // Phase 3: Teleport-dash behind hero with short 1.2s stun!
-        boss.castHint = '⚡ Телепорт-рывок за спину!';
-        boss.castHintTimer = 1.7;
+      } else if (boss.phase === 3 && boss.teleportCd <= 0) {
+        // Phase 3: Shadow teleport behind hero with 0.9s visible telegraph -> 1 strike -> 1.2s recovery pause, min 7.5s CD!
+        boss.castHint = '👁 Засада за спиной! Удар через 0.9с!';
+        boss.castHintTimer = 2.1;
         const behindAng = boss.yaw;
-        const nx = target.x + Math.sin(behindAng) * 4.2;
-        const nz = target.z + Math.cos(behindAng) * 4.2;
+        const nx = target.x + Math.sin(behindAng) * 5.0;
+        const nz = target.z + Math.cos(behindAng) * 5.0;
         const nRad = Math.hypot(nx, nz);
         boss.x = nRad > arenaRadius - 7 ? (nx / nRad) * (arenaRadius - 7) : nx;
         boss.z = nRad > arenaRadius - 7 ? (nz / nRad) * (arenaRadius - 7) : nz;
         boss.y = sampleGroundY(boss.x, boss.z, target.y);
         pushTelegraph({
           kind: 'stun',
-          x: boss.x,
-          y: boss.y,
-          z: boss.z,
-          radius: 5.8,
-          duration: 1.0,
+          x: target.x,
+          y: sampleGroundY(target.x, target.z, target.y),
+          z: target.z,
+          radius: 5.4,
+          duration: BOSS_SHADOW_TELEGRAPH_SEC,
           damage: Math.round(30 * diffMult),
-          stunSec: 1.2,
+          stunSec: 1.0,
           knockback: 6,
         });
-        boss.specialCd = 3.1;
+        boss.teleportCd = BOSS_TELEPORT_COOLDOWN_SEC;
+        boss.attackRecoveryTimer = BOSS_SHADOW_TELEGRAPH_SEC + BOSS_POST_STRIKE_RECOVERY_SEC;
+        boss.meleeCd = Math.max(boss.meleeCd, BOSS_SHADOW_TELEGRAPH_SEC + BOSS_POST_STRIKE_RECOVERY_SEC + 0.3);
+        boss.specialCd = 4.5;
       } else {
         // Phase 1+: Leap behind + circular claw splash
         boss.castHint = '⚠ Круговой сплеш когтями!';
@@ -881,7 +972,7 @@ export function stepAdventureBoss(
           stunSec: 0,
           knockback: 6,
         });
-        boss.specialCd = 3.7;
+        boss.specialCd = 4.4;
       }
     }
   }

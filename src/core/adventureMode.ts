@@ -800,6 +800,7 @@ export interface BuildAdventureResultParams {
   bonusDnaLoot?: number;
   bonusCreditsLoot?: number;
   bossDefeated?: boolean;
+  rewardMultiplier?: number;
 }
 
 /**
@@ -810,6 +811,7 @@ export function buildAdventureResultPayload(
 ): AdventureToSpaceResult {
   const diff = Math.max(1, Math.min(10, params.mission.difficulty));
   const diffMult = 1 + (diff - 1) * 0.3;
+  const hardcoreMult = Math.max(1, Math.min(3.5, params.rewardMultiplier ?? 1));
   const victoryBonus = params.status === 'victory' ? 1 : params.status === 'evacuated' ? 0.45 : 0.2;
   const bossBonusMult = params.bossDefeated ? 1 : 0;
 
@@ -820,7 +822,8 @@ export function buildAdventureResultPayload(
       params.kills * 26 +
       params.capturedCreatures.length * 55 +
       bossBonusMult * 220) *
-      diffMult
+      diffMult *
+      (1 + (hardcoreMult - 1) * 0.5)
   );
   const dnaLoot = isDefeat
     ? 0
@@ -829,7 +832,8 @@ export function buildAdventureResultPayload(
           params.kills * 18 +
           params.relics.length * 85 +
           bossBonusMult * 160) *
-          diffMult
+          diffMult *
+          hardcoreMult
       ) + Math.max(0, Math.round(params.bonusDnaLoot ?? 0));
   const creditsLoot = isDefeat
     ? 0
@@ -840,7 +844,8 @@ export function buildAdventureResultPayload(
           params.capturedCreatures.length * 115 +
           (params.planetConquered ? 420 : 0) +
           bossBonusMult * 460) *
-          diffMult
+          diffMult *
+          hardcoreMult
       ) + Math.max(0, Math.round(params.bonusCreditsLoot ?? 0));
 
   // Survivors gain +1 level and +14 maxHp on victorious missions!
@@ -858,6 +863,15 @@ export function buildAdventureResultPayload(
     };
   });
 
+  const prevClears =
+    typeof params.mission.clearCount === 'number' && Number.isFinite(params.mission.clearCount)
+      ? Math.max(0, Math.round(params.mission.clearCount))
+      : undefined;
+  const nextClears =
+    prevClears !== undefined
+      ? prevClears + (params.status === 'victory' ? 1 : 0)
+      : undefined;
+
   return {
     missionInstanceId: params.mission.missionInstanceId,
     planetId: params.mission.planetId,
@@ -869,6 +883,8 @@ export function buildAdventureResultPayload(
     capturedCreatures: isDefeat ? [] : [...params.capturedCreatures],
     planetConquered: isDefeat ? false : Boolean(params.planetConquered),
     squadSurvivors,
+    ...(params.mission.rationLevel !== undefined ? { rationLevel: params.mission.rationLevel } : {}),
+    ...(nextClears !== undefined ? { clearCount: nextClears } : {}),
   };
 }
 

@@ -1,12 +1,29 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
-import { AdventurePlanetDefinition } from '../adventures/planetTypes';
+import {
+  AllyNavigationState,
+  createAllyNavigationState,
+  stepAllyNavigationAssist,
+} from '../adventures/allyNavigation';
+import {
+  computeDarknessVisionRadius,
+  createInitialOxygenState,
+  stepOxygen,
+} from '../adventures/hazardMechanics';
+import { AdventurePlanetDefinition, AdventurePlanetId } from '../adventures/planetTypes';
+import {
+  PoisonState,
+  applyPoisonEffect,
+  createInitialRationState,
+  stepHealingRation,
+  stepPoisonEffect,
+  tryConsumeHealingRation,
+} from '../adventures/questProgression';
 import { consumeWeaponAmmo } from '../core/ammoSystem';
 import {
   GUARD_COOLDOWN_SEC,
   GUARD_INVULN_DURATION_SEC,
   MELEE_COMBO_STEPS,
-  POISON_TICK_DAMAGE,
   activateGuardShield,
   computeAimLaunchVelocity,
   computeGuardedIncomingDamage,
@@ -101,15 +118,23 @@ import {
   GameHUD,
   HudSnapshot,
   LookedTargetInfo,
+  WorldHpBarItem,
 } from './GameHUD';
 
 export interface WorldSceneProps {
   save: CreatureSaveData;
   adventureMission: SpaceToAdventureMission;
   adventurePlanet: AdventurePlanetDefinition;
+  rationLevel?: 1 | 2 | 3;
+  planetClearCount?: number;
   mqttClient?: MqttRoomClient | null;
   mqttSnapshot?: MqttRoomSnapshot | null;
   onExitToPolygon?: () => void;
+  onMissionOutcome?: (
+    planetId: AdventurePlanetId,
+    status: AdventureResultStatus,
+    bonusUpgradePoints?: number
+  ) => void;
 }
 
 interface AllyActor {
@@ -131,6 +156,8 @@ interface AllyActor {
   attackAnim: number;
   hitFlash: number;
   stunTimer: number;
+  nav: AllyNavigationState;
+  isAssistFlying: boolean;
   rig: CreatureRig;
 }
 
@@ -172,9 +199,12 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
   save,
   adventureMission,
   adventurePlanet,
+  rationLevel = 1,
+  planetClearCount = 0,
   mqttClient = null,
   mqttSnapshot = null,
   onExitToPolygon,
+  onMissionOutcome,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [gameState, setGameState] = useState<'playing' | 'paused'>('playing');
@@ -237,13 +267,23 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
     guardActiveSec: 0,
     guardCooldownSec: 0,
     isFlying: false,
+    isSwimming: false,
+    isUnderwater: false,
+    oxygen: 100,
+    inBubbleGeyser: false,
+    oxygenSuffocating: false,
     reconCamActive: false,
     cursorFree: false,
     playerStunTimer: 0,
     playerPoisonTimer: 0,
+    rationCharges: rationLevel,
+    rationMaxCharges: rationLevel,
+    rationHealRemainingSec: 0,
+    rationHealProgress: 0,
     hitmarkerActive: false,
     rearDanger: false,
     lookedTarget: null,
+    worldHpBars: [],
     contextHint: null,
     toast: null,
     floatingDamages: [],
@@ -279,6 +319,7 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
     issueTacticalOrder: (kind: TacticalPingKind) => void;
     cycleMeleeWeapon: () => void;
     triggerGuard: () => void;
+    useRation: () => void;
     interact: () => void;
     toggleReconCam: () => void;
     toggleCursorMode: () => void;
@@ -296,6 +337,7 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
     issueTacticalOrder: () => {},
     cycleMeleeWeapon: () => {},
     triggerGuard: () => {},
+    useRation: () => {},
     interact: () => {},
     toggleReconCam: () => {},
     toggleCursorMode: () => {},
@@ -354,9 +396,19 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
 
     const renderer = createStandardRenderer(container, isSoftwareGl);
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color(adventurePlanet.skyColor);
-    scene.fog = new THREE.FogExp2(adventurePlanet.fogColor, isSoftwareGl ? 0.004 : 0.0055);
-    if (!isSoftwareGl) {
+    const baseSkyColor = new THREE.Color(adventurePlanet.skyColor);
+    const baseFogColor = new THREE.Color(adventurePlanet.fogColor);
+    const underwaterFogColor = new THREE.Color('#0c4a6e');
+    const underwaterSkyColor = new THREE.Color('#082f49');
+    const baseFogDensity = adventurePlanet.darknessMode
+      ? adventurePlanet.darknessMode.fogDensity
+      : isSoftwareGl
+        ? 0.004
+        : 0.0055;
+    scene.background = baseSkyColor.clone();
+    const sceneFog = new THREE.FogExp2(adventurePlanet.fogColor, baseFogDensity);
+    scene.fog = sceneFog;
+    if (!isSoftwareGl && !adventurePlanet.darknessMode) {
       applyStudioEnvironment(renderer, scene);
     }
 
@@ -367,22 +419,23 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
       isSoftwareGl ? 220 : 380
     );
 
-    // Lighting tailored to the alien planet (with warm fill + hero beacon for deep labyrinth corridors)
-    const ambientLight = new THREE.AmbientLight('#fff2e0', 0.44);
+    // Lighting tailored to the alien planet (darkness catacombs dim global lights and rely on hero lantern + altars!)
+    const isDarkCatacombs = Boolean(adventurePlanet.darknessMode);
+    const ambientLight = new THREE.AmbientLight('#fff2e0', isDarkCatacombs ? 0.09 : 0.44);
     scene.add(ambientLight);
 
     const hemiLight = new THREE.HemisphereLight(
       adventurePlanet.hemiSkyHex,
       adventurePlanet.hemiGroundHex,
-      1.18
+      isDarkCatacombs ? 0.16 : 1.18
     );
     scene.add(hemiLight);
 
-    const heroLight = new THREE.PointLight('#ffe8cc', 2.4, 28, 1.3);
+    const heroLight = new THREE.PointLight('#ffe8cc', isDarkCatacombs ? 3.4 : 2.4, isDarkCatacombs ? 20 : 28, 1.3);
     heroLight.position.set(0, 3.2, 0);
     scene.add(heroLight);
 
-    const dirLight = new THREE.DirectionalLight(adventurePlanet.sunHex, 1.55);
+    const dirLight = new THREE.DirectionalLight(adventurePlanet.sunHex, isDarkCatacombs ? 0.18 : 1.55);
     dirLight.position.set(42, 68, 34);
     if (!isSoftwareGl && activeGfx.shadows !== 'off') {
       dirLight.castShadow = true;
@@ -652,6 +705,8 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
         attackAnim: 0,
         hitFlash: 0,
         stunTimer: 0,
+        nav: createAllyNavigationState(0, 0),
+        isAssistFlying: false,
         rig: allyRig,
       });
     }
@@ -687,6 +742,13 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
     let lastMouseX: number | null = null;
     let lastMouseY: number | null = null;
 
+    // Hero-only gradual healing rations (1 -> 2 -> 3 charges per map) & spider/serpent venom DoT
+    let rationState = createInitialRationState(rationLevel);
+    let rationSparkleCd = 0;
+    let poisonState: PoisonState = { remainingSec: 0, dps: 0 };
+    let poisonDamageAccum = 0;
+    let miniBossBonusPoints = 0;
+
     // Adventure Outcome / Evacuation handler
     let adventureLayer: AdventureWorldLayer | null = null;
 
@@ -709,6 +771,7 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
       const payload = adventureLayer.buildResultPayload(resolvedStatus, survivingSquad);
       adventureOutcomeRef.current = payload;
       setAdventureOutcome(payload);
+      onMissionOutcome?.(adventurePlanet.id, resolvedStatus, miniBossBonusPoints);
       if (document.pointerLockElement) {
         document.exitPointerLock?.();
       }
@@ -804,7 +867,28 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
             spawnParticles(target.pos.clone().add(new THREE.Vector3(0, 1.1, 0)), 8, '#fde047', 4.2, 0.65);
           }
         },
-      }
+        onRestoreStamina: (amount) => {
+          state.needs.stamina = Math.min(
+            metricsRef.current.derived.maxStamina,
+            state.needs.stamina + amount
+          );
+          flightExhausted = false;
+        },
+        onPullPlayer: (pullX, pullZ) => {
+          playerPos.x += pullX;
+          playerPos.z += pullZ;
+        },
+        onPoisonPlayer: (durationSec, dps) => {
+          if (state.isGuarding) return;
+          poisonState = applyPoisonEffect(poisonState, durationSec, dps);
+          state.playerPoisonTimer = poisonState.remainingSec;
+          showToast('☠ Вы отравлены ядом! Используйте еду [H] для лечения!', 2.6);
+        },
+        onMiniBossKilled: () => {
+          miniBossBonusPoints += 45;
+        },
+      },
+      planetClearCount
     );
 
     const sampleGroundY = (x: number, z: number, refY?: number) =>
@@ -813,6 +897,9 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
     // Position Hero, Camera, and Squad at the planet's spawn pad
     const effSpawn = adventureLayer.effectivePlayerSpawn;
     playerPos.set(effSpawn.x, sampleGroundY(effSpawn.x, effSpawn.z, effSpawn.y), effSpawn.z);
+    const lastSafeIslandPos = playerPos.clone();
+    let oxygenState = createInitialOxygenState();
+    let oxygenSuffocationAccum = 0;
     playerYaw = effSpawn.yaw;
     prevPlayerYawForBank = playerYaw;
     camYaw = playerYaw - Math.PI;
@@ -833,6 +920,8 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
       const mult = getSquadClassMultipliers(al.role);
       const ay = sampleGroundY(ax, az, playerPos.y) + (mult.isFlying ? mult.flightAltitude : 0);
       al.pos.set(ax, ay, az);
+      al.nav = createAllyNavigationState(ax, az);
+      al.isAssistFlying = false;
       al.rig.root.position.copy(al.pos);
     });
 
@@ -915,11 +1004,23 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
         nearCampLight: false,
       });
 
+    let pointerNdcX = 0;
+    let pointerNdcY = 0.16;
+
     const getCrosshairRayDir = (out: THREE.Vector3): THREE.Vector3 => {
       // Match GameHUD reticle: top-[42%] (NDC y=+0.16) in hip-fire, top-1/2 (NDC y=0) in RMB ADS
       _ndc.set(0, isAimingRanged ? 0 : 0.16);
       _raycaster.setFromCamera(_ndc, camera);
       return out.copy(_raycaster.ray.direction).normalize();
+    };
+
+    const getHoverRayDir = (out: THREE.Vector3): THREE.Vector3 => {
+      if (state.cursorFree) {
+        _ndc.set(pointerNdcX, pointerNdcY);
+        _raycaster.setFromCamera(_ndc, camera);
+        return out.copy(_raycaster.ray.direction).normalize();
+      }
+      return getCrosshairRayDir(out);
     };
 
     const computeAimPoint = (maxRange: number): THREE.Vector3 => {
@@ -950,6 +1051,25 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
         soundEngine.play('pickup');
         spawnParticles(playerPos.clone().add(new THREE.Vector3(0, 1.1, 0)), 10, '#38bdf8', 3.6, 0.75);
         showToast(`Щит активен (${GUARD_INVULN_DURATION_SEC}с · КД ${GUARD_COOLDOWN_SEC}с)`, 1.6);
+      }
+    };
+
+    const consumeHealingRation = () => {
+      if (gameStateRef.current !== 'playing' || adventureOutcomeRef.current) return;
+      const maxHp = metricsRef.current.derived.maxHp;
+      const res = tryConsumeHealingRation(rationState, state.needs.hp, maxHp);
+      rationState = res.next;
+      if (res.consumed) {
+        rationSparkleCd = 0;
+        soundEngine.play('pickup');
+        spawnParticles(playerPos.clone().add(new THREE.Vector3(0, 1.2, 0)), 14, '#4ade80', 3.8, 0.85);
+        spawnFloatingDamage(playerPos, '+ЕДА (лечение)', '#86efac');
+        showToast(
+          `🍖 Еда съедена: постепенное лечение героя (осталось ${rationState.charges}/${rationState.maxCharges})`,
+          2.6
+        );
+      } else if (res.reason) {
+        showToast(res.reason, 1.8);
       }
     };
 
@@ -1161,6 +1281,7 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
         showToast(`Оружие: ${next.name}`);
       },
       triggerGuard,
+      useRation: consumeHealingRation,
       interact: performInteract,
       toggleReconCam: () => {
         state.reconCamActive = !state.reconCamActive;
@@ -1216,7 +1337,7 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
         setMuted(soundEngine.toggleMute());
         return;
       }
-      if (code === 'KeyH' && gameStateRef.current === 'playing') {
+      if (code === 'KeyU' && gameStateRef.current === 'playing') {
         setFocusMode((f) => !f);
         return;
       }
@@ -1234,6 +1355,7 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
       if (code === 'Space' && isNewPress) jumpBuffer = 0.14;
       if (code === 'KeyE' && isNewPress) performInteract();
       if (code === 'KeyX' && isNewPress) triggerGuard();
+      if ((code === 'KeyH' || code === 'Digit3') && isNewPress) consumeHealingRation();
       if (code === 'KeyQ' && isNewPress) performRangedAttack();
       if (code === 'KeyF' && isNewPress) performMeleeAttack();
       if (code === 'KeyB' && isNewPress) actionsRef.current.toggleReconCam();
@@ -1293,6 +1415,11 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
     };
 
     const onMouseMove = (e: MouseEvent) => {
+      const rect = canvasEl.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        pointerNdcX = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+        pointerNdcY = -(((e.clientY - rect.top) / rect.height) * 2 - 1);
+      }
       if (gameStateRef.current !== 'playing' || adventureOutcomeRef.current || state.cursorFree) {
         lastMouseX = null;
         lastMouseY = null;
@@ -1372,13 +1499,39 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
       state.domeToastCd = Math.max(0, state.domeToastCd - dt);
       airDashCd = Math.max(0, airDashCd - dt);
 
-      if (state.playerPoisonTimer > 0 && gameStateRef.current === 'playing' && !adventureOutcomeRef.current) {
-        state.playerPoisonTimer = Math.max(0, state.playerPoisonTimer - dt);
-        state.playerPoisonTickCd -= dt;
-        if (state.playerPoisonTickCd <= 0) {
-          state.playerPoisonTickCd = 1.0;
-          damagePlayer(POISON_TICK_DAMAGE, 'ranged');
+      // Hero-only gradual healing ration HoT tick
+      if (gameStateRef.current === 'playing' && !adventureOutcomeRef.current && rationState.activeTimer > 0) {
+        const healStep = stepHealingRation(rationState, dt);
+        rationState = healStep.next;
+        if (healStep.healAmount > 0 && state.needs.hp > 0) {
+          state.needs.hp = Math.min(m.derived.maxHp, state.needs.hp + healStep.healAmount);
+          rationSparkleCd -= dt;
+          if (rationSparkleCd <= 0) {
+            rationSparkleCd = 0.42;
+            spawnParticles(playerPos.clone().add(new THREE.Vector3(0, 1.15, 0)), 5, '#4ade80', 2.4, 0.55);
+          }
         }
+      }
+
+      // Venom DoT tick (spiders / venomous serpents)
+      if (poisonState.remainingSec > 0 && gameStateRef.current === 'playing' && !adventureOutcomeRef.current) {
+        const pStep = stepPoisonEffect(poisonState, dt);
+        poisonState = pStep.next;
+        state.playerPoisonTimer = poisonState.remainingSec;
+        poisonDamageAccum += pStep.damage;
+        if (poisonDamageAccum >= 4.0) {
+          const tickDmg = Math.round(poisonDamageAccum);
+          poisonDamageAccum -= tickDmg;
+          state.needs.hp = Math.max(0, state.needs.hp - tickDmg);
+          spawnFloatingDamage(playerPos, `-${tickDmg} (яд)`, '#a3e635');
+          spawnParticles(playerPos.clone().add(new THREE.Vector3(0, 1.1, 0)), 6, '#84cc16', 2.8, 0.55);
+          if (state.needs.hp <= 0) {
+            triggerAdventureOutcome('defeat');
+          }
+        }
+      } else {
+        state.playerPoisonTimer = 0;
+        poisonDamageAccum = 0;
       }
 
       if (gameStateRef.current === 'paused' || adventureOutcomeRef.current) {
@@ -1399,7 +1552,11 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
       }
 
       const wantSprint = (keys.has('ShiftLeft') || keys.has('ShiftRight')) && state.needs.stamina > 6;
-      const wantDive = keys.has('ControlLeft') || keys.has('ControlRight');
+      const wantDive =
+        keys.has('KeyC') ||
+        keys.has('ControlLeft') ||
+        keys.has('ControlRight') ||
+        keys.has('ShiftLeft');
       const wantRise = keys.has('Space') || touchInputRef.current.riseHeld;
 
       if (touchInputRef.current.guardHeld) {
@@ -1423,17 +1580,23 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
       let isGlidingActive = false;
       let isHoveringActive = false;
 
+      const waterLevel = adventurePlanet.waterLevel;
+      const inWater = typeof waterLevel === 'number' && playerPos.y < waterLevel - 0.35;
+      const isUnderwater = typeof waterLevel === 'number' && playerPos.y + 1.15 < waterLevel;
+
       const groundY = sampleGroundY(playerPos.x, playerPos.z, playerPos.y);
       const aheadY = sampleGroundY(playerPos.x + _v1.x * 0.85, playerPos.z + _v1.z * 0.85, playerPos.y);
       const slopeRise = Math.max(0, aheadY - groundY);
       const slopeMult =
-        isGrounded && slopeRise > 0.25
+        isGrounded && !inWater && slopeRise > 0.25
           ? Math.max(0.58, 1 - slopeRise * 0.35 * (1 - m.derived.slopeStability))
           : 1.0;
 
       const slowMult = state.slowTimer > 0 ? 0.55 : 1.0;
-      const targetSpeed = (wantSprint ? m.derived.sprintSpeed : m.derived.walkSpeed) * slopeMult * slowMult;
-      const accel = isGrounded ? 15.0 : wingType !== 'none' ? 8.2 : 5.5;
+      const targetSpeed = inWater
+        ? m.derived.walkSpeed * (wantSprint ? 1.08 : 0.88) * slowMult
+        : (wantSprint ? m.derived.sprintSpeed : m.derived.walkSpeed) * slopeMult * slowMult;
+      const accel = inWater ? 8.8 : isGrounded ? 15.0 : wingType !== 'none' ? 8.2 : 5.5;
       const blend = 1 - Math.exp(-accel * dt);
       playerVel.x = THREE.MathUtils.lerp(playerVel.x, hasMoveInput ? _v1.x * targetSpeed : 0, blend);
       playerVel.z = THREE.MathUtils.lerp(playerVel.z, hasMoveInput ? _v1.z * targetSpeed : 0, blend);
@@ -1464,103 +1627,138 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
       const jumpScale = 1 / Math.pow(gravMult, 0.35);
       const liftScale = 1 / Math.pow(gravMult, 0.72);
 
-      if (jumpBuffer > 0 && coyoteTimer > 0 && state.needs.stamina >= 8) {
-        playerVel.y = m.derived.jumpForce * jumpScale;
+      if (inWater && typeof waterLevel === 'number') {
+        // Full 3D underwater swimming & diving: WASD swim, Space rise/breach, C/Shift/look-down dive
+        flightExhausted = false;
         isGrounded = false;
-        coyoteTimer = 0;
-        jumpBuffer = 0;
-        playerSquashY = 1.22;
-        state.needs.stamina = Math.max(0, state.needs.stamina - 8);
-        soundEngine.play('jump');
-      } else if (
-        jumpBuffer > 0 &&
-        !isGrounded &&
-        !flightExhausted &&
-        doubleJumpAvailable &&
-        state.needs.stamina > FLIGHT_FALL_STAMINA_THRESHOLD + 4
-      ) {
-        playerVel.y = m.derived.jumpForce * 0.92 * jumpScale;
-        doubleJumpAvailable = false;
-        jumpBuffer = 0;
-        state.needs.stamina = Math.max(0, state.needs.stamina - 14);
-        soundEngine.play('jump');
-        spawnParticles(playerPos, 8, '#fef08a', 3.5, 0.85);
-      }
-
-      const flightAir = stepFlightExhaustion({
-        stamina: state.needs.stamina,
-        isGrounded,
-        isSwimming: false,
-        wasExhausted: flightExhausted,
-        hasWings: wingType !== 'none',
-        wantRise,
-        capability: m.derived.flightCapability,
-      });
-      flightExhausted = flightAir.exhausted;
-      if (flightAir.triggeredFall) {
-        showToast('Силы упали до 10 в воздухе — падение!', 2.2);
-        if (playerVel.y > 0) playerVel.y = 0;
-      }
-
-      if (!isGrounded && wingType !== 'none' && !flightExhausted && (flightAir.canFly || flightAir.canGlide)) {
-        const cap = m.derived.flightCapability;
-        const ceilBase = adventurePlanet.isSkyWorld ? 0 : groundY;
-        if (flightAir.canGlide && playerVel.y < 0) {
-          isGlidingActive = true;
-          playerVel.y = Math.max(playerVel.y - 4.6 * gravMult * dt, -2.9 * Math.sqrt(gravMult));
-        } else if ((cap === 'flight' || cap === 'heavy_flight') && flightAir.canFly) {
-          isFlyingActive = true;
-          const liftPower =
-            (cap === 'heavy_flight' ? 27.5 : 25.2) *
-            Math.min(1.26, Math.max(0.76, m.derived.flightLiftRatio)) *
-            liftScale;
-          playerVel.y = Math.min(7.5 * liftScale, playerVel.y + (liftPower - 21.5 * gravMult) * dt);
-          if (playerPos.y > ceilBase + 26) playerVel.y = Math.min(0, playerVel.y);
-        } else if (cap === 'jetpack' && flightAir.canFly) {
-          isFlyingActive = true;
-          isHoveringActive = !wantDive;
-          const jetTargetVy = wantDive ? -3.6 * gravMult : (wantSprint ? 6.2 : 4.1) * liftScale;
-          playerVel.y = THREE.MathUtils.lerp(playerVel.y, jetTargetVy, 1 - Math.exp(-6.5 * dt));
-          if (playerPos.y > ceilBase + 32) playerVel.y = Math.min(0, playerVel.y);
-          if (Math.random() < (activeGfx.effectsDetail === 'minimal' ? 0.16 : 0.45)) {
-            spawnParticles(
-              playerPos.clone().add(new THREE.Vector3(0, 0.35, 0)),
-              2,
-              Math.random() > 0.35 ? '#38bdf8' : '#fde047',
-              2.6,
-              0.65
-            );
+        const lookDive = camPitch > 0.42 && moveF > 0 ? -5.8 : 0;
+        let targetVy = lookDive;
+        if (wantRise) {
+          if (playerPos.y >= waterLevel - 1.15) {
+            // Breach jump onto islet/shore!
+            playerVel.y = m.derived.jumpForce * 0.96 * jumpScale;
+            jumpBuffer = 0;
+          } else {
+            targetVy = 7.4;
           }
-          if (wantSprint && airDashCd <= 0 && hasMoveInput && state.needs.stamina >= 16) {
-            airDashCd = 1.2;
-            playerVel.x = _v1.x * (m.derived.sprintSpeed * 1.65);
-            playerVel.z = _v1.z * (m.derived.sprintSpeed * 1.65);
-            state.needs.stamina = Math.max(0, state.needs.stamina - 16);
-            spawnParticles(playerPos, 12, '#38bdf8', 5.4, 0.95);
-            soundEngine.play('jump');
-          }
-        } else if (cap === 'hover' && flightAir.canFly) {
-          isHoveringActive = true;
-          isFlyingActive = true;
-          const hoverTargetVy = wantDive ? -3.4 * gravMult : 1.1 * liftScale;
-          playerVel.y = THREE.MathUtils.lerp(playerVel.y, hoverTargetVy, 1 - Math.exp(-8 * dt));
-          if (playerPos.y > ceilBase + 22) playerVel.y = Math.min(0, playerVel.y);
-          if (wantSprint && airDashCd <= 0 && hasMoveInput && state.needs.stamina >= 22) {
-            airDashCd = 1.4;
-            playerVel.x = _v1.x * (m.derived.sprintSpeed * 1.6);
-            playerVel.z = _v1.z * (m.derived.sprintSpeed * 1.6);
-            state.needs.stamina = Math.max(0, state.needs.stamina - 22);
-            spawnParticles(playerPos, 12, '#7dd3fc', 5.0, 0.9);
-            soundEngine.play('jump');
-          }
-        } else {
-          playerVel.y -= 22.0 * gravMult * dt;
+        } else if (wantDive) {
+          targetVy = -6.8;
+        } else if (playerPos.y > waterLevel - 1.35 && Math.abs(lookDive) < 0.1) {
+          // Gentle surface float
+          targetVy = (waterLevel - 0.85 - playerPos.y) * 2.5;
+        }
+        if (!(wantRise && playerPos.y >= waterLevel - 1.15)) {
+          playerVel.y = THREE.MathUtils.lerp(playerVel.y, targetVy, 1 - Math.exp(-7.5 * dt));
         }
       } else {
-        playerVel.y -= (flightExhausted ? 26.5 : 22.0) * gravMult * dt;
+        if (jumpBuffer > 0 && coyoteTimer > 0 && state.needs.stamina >= 8) {
+          playerVel.y = m.derived.jumpForce * jumpScale;
+          isGrounded = false;
+          coyoteTimer = 0;
+          jumpBuffer = 0;
+          playerSquashY = 1.22;
+          state.needs.stamina = Math.max(0, state.needs.stamina - 8);
+          soundEngine.play('jump');
+        } else if (
+          jumpBuffer > 0 &&
+          !isGrounded &&
+          !flightExhausted &&
+          doubleJumpAvailable &&
+          state.needs.stamina > FLIGHT_FALL_STAMINA_THRESHOLD + 4
+        ) {
+          playerVel.y = m.derived.jumpForce * 0.92 * jumpScale;
+          doubleJumpAvailable = false;
+          jumpBuffer = 0;
+          state.needs.stamina = Math.max(0, state.needs.stamina - 14);
+          soundEngine.play('jump');
+          spawnParticles(playerPos, 8, '#fef08a', 3.5, 0.85);
+        }
+
+        const flightAir = stepFlightExhaustion({
+          stamina: state.needs.stamina,
+          isGrounded,
+          isSwimming: false,
+          wasExhausted: flightExhausted,
+          hasWings: wingType !== 'none',
+          wantRise,
+          capability: m.derived.flightCapability,
+        });
+        flightExhausted = flightAir.exhausted;
+        if (flightAir.triggeredFall) {
+          showToast('Силы упали до 10 в воздухе — падение!', 2.2);
+          if (playerVel.y > 0) playerVel.y = 0;
+        }
+
+        if (!isGrounded && wingType !== 'none' && !flightExhausted && (flightAir.canFly || flightAir.canGlide)) {
+          const cap = m.derived.flightCapability;
+          const ceilBase = adventurePlanet.isSkyWorld ? 0 : groundY;
+          if (flightAir.canGlide && playerVel.y < 0) {
+            isGlidingActive = true;
+            playerVel.y = Math.max(playerVel.y - 4.6 * gravMult * dt, -2.9 * Math.sqrt(gravMult));
+          } else if ((cap === 'flight' || cap === 'heavy_flight') && flightAir.canFly) {
+            isFlyingActive = true;
+            const liftPower =
+              (cap === 'heavy_flight' ? 27.5 : 25.2) *
+              Math.min(1.26, Math.max(0.76, m.derived.flightLiftRatio)) *
+              liftScale;
+            playerVel.y = Math.min(7.5 * liftScale, playerVel.y + (liftPower - 21.5 * gravMult) * dt);
+            if (playerPos.y > ceilBase + 26) playerVel.y = Math.min(0, playerVel.y);
+          } else if (cap === 'jetpack' && flightAir.canFly) {
+            isFlyingActive = true;
+            isHoveringActive = !wantDive;
+            const jetTargetVy = wantDive ? -3.6 * gravMult : (wantSprint ? 6.2 : 4.1) * liftScale;
+            playerVel.y = THREE.MathUtils.lerp(playerVel.y, jetTargetVy, 1 - Math.exp(-6.5 * dt));
+            if (playerPos.y > ceilBase + 32) playerVel.y = Math.min(0, playerVel.y);
+            if (Math.random() < (activeGfx.effectsDetail === 'minimal' ? 0.16 : 0.45)) {
+              spawnParticles(
+                playerPos.clone().add(new THREE.Vector3(0, 0.35, 0)),
+                2,
+                Math.random() > 0.35 ? '#38bdf8' : '#fde047',
+                2.6,
+                0.65
+              );
+            }
+            if (wantSprint && airDashCd <= 0 && hasMoveInput && state.needs.stamina >= 16) {
+              airDashCd = 1.2;
+              playerVel.x = _v1.x * (m.derived.sprintSpeed * 1.65);
+              playerVel.z = _v1.z * (m.derived.sprintSpeed * 1.65);
+              state.needs.stamina = Math.max(0, state.needs.stamina - 16);
+              spawnParticles(playerPos, 12, '#38bdf8', 5.4, 0.95);
+              soundEngine.play('jump');
+            }
+          } else if (cap === 'hover' && flightAir.canFly) {
+            isHoveringActive = true;
+            isFlyingActive = true;
+            const hoverTargetVy = wantDive ? -3.4 * gravMult : 1.1 * liftScale;
+            playerVel.y = THREE.MathUtils.lerp(playerVel.y, hoverTargetVy, 1 - Math.exp(-8 * dt));
+            if (playerPos.y > ceilBase + 22) playerVel.y = Math.min(0, playerVel.y);
+            if (wantSprint && airDashCd <= 0 && hasMoveInput && state.needs.stamina >= 22) {
+              airDashCd = 1.4;
+              playerVel.x = _v1.x * (m.derived.sprintSpeed * 1.6);
+              playerVel.z = _v1.z * (m.derived.sprintSpeed * 1.6);
+              state.needs.stamina = Math.max(0, state.needs.stamina - 22);
+              spawnParticles(playerPos, 12, '#7dd3fc', 5.0, 0.9);
+              soundEngine.play('jump');
+            }
+          } else {
+            playerVel.y -= 22.0 * gravMult * dt;
+          }
+        } else {
+          playerVel.y -= (flightExhausted ? 26.5 : 22.0) * gravMult * dt;
+        }
       }
 
       playerPos.addScaledVector(playerVel, dt);
+
+      // Hurricane Wind Gust lateral push (p11_aether_spires)
+      if (adventurePlanet.windGusts && adventureLayer) {
+        const wind = adventureLayer.sampleWindForce(playerPos, elapsed);
+        if (wind.active && !wind.sheltered) {
+          const pushScale = isGrounded ? 0.45 : 0.92;
+          playerPos.x += wind.fx * pushScale * dt;
+          playerPos.z += wind.fz * pushScale * dt;
+        }
+      }
 
       // Planet updrafts, labyrinth fly ceiling, solid walls, ground landing & Sky-Islands void safety
       if (adventureLayer) {
@@ -1590,27 +1788,103 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
         const wasGrounded = isGrounded;
         if (playerPos.y <= newGroundY) {
           playerPos.y = newGroundY;
-          if (!wasGrounded && playerVel.y < -4.5) {
+          if (!wasGrounded && !inWater && playerVel.y < -4.5) {
             playerSquashY = 0.78;
           }
           playerVel.y = Math.max(0, playerVel.y);
-          isGrounded = true;
+          isGrounded = !inWater;
           flightExhausted = false;
+          if (
+            adventurePlanet.isSkyWorld &&
+            playerPos.y > (adventurePlanet.voidFloorY ?? -14) + 6.0
+          ) {
+            lastSafeIslandPos.copy(playerPos);
+          }
         } else {
           isGrounded = false;
         }
 
         if (adventurePlanet.isSkyWorld && playerPos.y < (adventurePlanet.voidFloorY ?? -14) + 3.0) {
-          playerPos.set(
-            adventurePlanet.playerSpawn.x,
-            (adventurePlanet.playerSpawn.y ?? 0) + 1.4,
-            adventurePlanet.playerSpawn.z
-          );
+          playerPos.set(lastSafeIslandPos.x, lastSafeIslandPos.y + 1.4, lastSafeIslandPos.z);
           playerVel.set(0, 0, 0);
           isGrounded = false;
           flightExhausted = false;
-          showToast('Воздушный поток вернул вас на остров корабля!', 2.6);
+          const fallPct =
+            adventurePlanet.voidFallDamagePct && adventurePlanet.voidFallDamagePct > 0
+              ? adventurePlanet.voidFallDamagePct
+              : 0.2;
+          const fallPenalty = Math.max(10, Math.round(m.derived.maxHp * fallPct));
+          state.needs.hp = Math.max(0, state.needs.hp - fallPenalty);
+          spawnFloatingDamage(playerPos, `-${fallPenalty} (пропасть)`, '#fb7185');
+          soundEngine.play('hit');
+          showToast(
+            `🌪 Падение в пропасть! -${Math.round(fallPct * 100)}% HP — возврат на безопасный остров!`,
+            3.0
+          );
+          if (state.needs.hp <= 0) {
+            triggerAdventureOutcome('defeat');
+          }
         }
+      }
+
+      // Underwater Oxygen & Suffocation (p07_abyss_reef, p09_sunken_citadel)
+      if (typeof waterLevel === 'number') {
+        const inBubbleGeyser = adventureLayer ? adventureLayer.isInsideBubbleGeyser(playerPos) : false;
+        const oxRes = stepOxygen(
+          oxygenState,
+          dt,
+          isUnderwater,
+          inBubbleGeyser,
+          adventureMission.difficulty || 1
+        );
+        oxygenState = oxRes.next;
+        if (oxRes.suffocationDamage > 0) {
+          oxygenSuffocationAccum += oxRes.suffocationDamage;
+          if (oxygenSuffocationAccum >= 6) {
+            const dmg = Math.round(oxygenSuffocationAccum);
+            oxygenSuffocationAccum = 0;
+            damagePlayer(dmg, 'ranged');
+            showToast('⚠ КИСЛОРОД НА НУЛЕ! Всплывайте или ищите пузырьковый гейзер!', 1.8);
+          }
+        } else {
+          oxygenSuffocationAccum = 0;
+        }
+      }
+
+      // Dynamic Fog & Lantern Lighting (Underwater cyan-teal fog OR Shadow Catacombs darkness radius)
+      const camSubmerged = typeof waterLevel === 'number' && camera.position.y < waterLevel - 0.12;
+      if (camSubmerged) {
+        sceneFog.color.lerp(underwaterFogColor, 1 - Math.exp(-8 * dt));
+        sceneFog.density = THREE.MathUtils.lerp(sceneFog.density, 0.032, 1 - Math.exp(-8 * dt));
+        (scene.background as THREE.Color).lerp(underwaterSkyColor, 1 - Math.exp(-8 * dt));
+      } else if (adventurePlanet.darknessMode) {
+        const litAltars = adventureLayer?.getLitAltarsCount() ?? 0;
+        const altarBoost = adventureLayer?.getAltarLightBoost(playerPos) ?? 0;
+        const eyeBonus = Math.max(0, (m.derived.visionRange - 24) * 0.25);
+        const vis = computeDarknessVisionRadius({
+          baseRadius: adventurePlanet.darknessMode.baseVisionRadius,
+          intellect: m.core.intellect,
+          eyeQualityBonus: eyeBonus,
+          litAltars,
+        });
+        heroLight.decay = 0.8;
+        heroLight.distance = vis.lightDistance * (1.7 + altarBoost * 0.85);
+        heroLight.intensity = vis.lightIntensity * (5.6 + altarBoost * 3.4);
+        // When a Light Altar is lit, dramatically brighten the chamber & lift dark fog!
+        const targetHemi = 0.2 + litAltars * 0.22 + altarBoost * 0.72;
+        const targetAmbient = 0.1 + litAltars * 0.1 + altarBoost * 0.34;
+        const targetDir = 0.18 + litAltars * 0.14 + altarBoost * 0.32;
+        hemiLight.intensity = THREE.MathUtils.lerp(hemiLight.intensity, targetHemi, 1 - Math.exp(-4 * dt));
+        ambientLight.intensity = THREE.MathUtils.lerp(ambientLight.intensity, targetAmbient, 1 - Math.exp(-4 * dt));
+        dirLight.intensity = THREE.MathUtils.lerp(dirLight.intensity, targetDir, 1 - Math.exp(-4 * dt));
+        const targetFogDensity = Math.max(0.012, vis.fogDensity * 0.76 * (1 - altarBoost * 0.74));
+        sceneFog.color.lerp(baseFogColor, 1 - Math.exp(-5 * dt));
+        sceneFog.density = THREE.MathUtils.lerp(sceneFog.density, targetFogDensity, 1 - Math.exp(-4 * dt));
+        (scene.background as THREE.Color).lerp(baseSkyColor, 1 - Math.exp(-5 * dt));
+      } else {
+        sceneFog.color.lerp(baseFogColor, 1 - Math.exp(-8 * dt));
+        sceneFog.density = THREE.MathUtils.lerp(sceneFog.density, baseFogDensity, 1 - Math.exp(-8 * dt));
+        (scene.background as THREE.Color).lerp(baseSkyColor, 1 - Math.exp(-8 * dt));
       }
 
       playerRig.root.position.copy(playerPos);
@@ -1619,12 +1893,12 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
 
       // Stamina & passive regen (frozen hunger=100, thirst=100, fatigue=0 on quest planets)
       const nextNeeds = tickNeeds(state.needs, dt, m.derived, {
-        isSprinting: wantSprint && hasMoveInput && !isFlyingActive && !isGlidingActive,
-        isSwimming: false,
-        isUnderwater: false,
+        isSprinting: wantSprint && hasMoveInput && !isFlyingActive && !isGlidingActive && !inWater,
+        isSwimming: inWater,
+        isUnderwater,
         isFlying: isFlyingActive,
         isGliding: isGlidingActive,
-        isAirborne: !isGrounded,
+        isAirborne: !isGrounded && !inWater,
         isDaytime: true,
         freezeSurvivalNeeds: true,
       });
@@ -1716,7 +1990,7 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
       playerRig.update({
         moveSpeed: horizSpeed,
         walkPhase: playerWalkPhase,
-        isSwimming: false,
+        isSwimming: inWater,
         isGrounded,
         isGliding: isGlidingActive,
         isFlying: isFlyingActive,
@@ -1874,16 +2148,21 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
           : 1.35;
 
         let allySpeed = 0;
-        if (dist > stopDist) {
-          const spd = m.derived.walkSpeed * 0.96 * mult.speedMult;
+        let collidedWall = false;
+        let moveDirX = dx / Math.max(0.001, dist);
+        let moveDirZ = dz / Math.max(0.001, dist);
+        const wantAllyMove = dist > stopDist;
+
+        if (wantAllyMove) {
+          const flightBoost = ally.isAssistFlying ? 1.24 : 1.0;
+          const spd = m.derived.walkSpeed * 0.96 * mult.speedMult * flightBoost;
           const prevX = ally.pos.x;
           const prevZ = ally.pos.z;
-          const moveDirX = dx / Math.max(0.001, dist);
-          const moveDirZ = dz / Math.max(0.001, dist);
           ally.pos.x += moveDirX * spd * dt;
           ally.pos.z += moveDirZ * spd * dt;
-          if (!isFlier && adventureLayer) {
+          if (!isFlier && !ally.isAssistFlying && adventureLayer) {
             const advW = adventureLayer.resolveWallCollision(ally.pos.x, ally.pos.z, ally.pos.y, 0.72);
+            collidedWall = advW.collided;
             ally.pos.x = advW.x;
             ally.pos.z = advW.z;
           }
@@ -1944,29 +2223,104 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
         }
 
         const allyGround = sampleGroundY(ally.pos.x, ally.pos.z, ally.pos.y);
-        if (isFlier) {
-          const targetAirY = allyGround + mult.flightAltitude + Math.sin(elapsed * 2.8 + idx * 1.35) * 0.28;
+        const aheadGround = wantAllyMove
+          ? sampleGroundY(ally.pos.x + moveDirX * 1.35, ally.pos.z + moveDirZ * 1.35, ally.pos.y)
+          : allyGround;
+        const navRes = stepAllyNavigationAssist(ally.nav, {
+          dt,
+          allyX: ally.pos.x,
+          allyY: ally.pos.y,
+          allyZ: ally.pos.z,
+          allyGroundY: allyGround,
+          aheadGroundY: aheadGround,
+          targetY: advTarget ? advTarget.y : playerPos.y,
+          wantMove: wantAllyMove,
+          collidedWall,
+          isPermanentFlier: isFlier,
+          waterLevel,
+          playerInWater: inWater,
+        });
+        ally.nav = navRes.next;
+        ally.isAssistFlying = navRes.isAssistFlying;
+
+        const allyInWater =
+          typeof waterLevel === 'number' &&
+          !ally.isAssistFlying &&
+          allyGround < waterLevel - 0.5;
+        const skyVoidLimit = (adventurePlanet.voidFloorY ?? -14) + 2.8;
+
+        // Squad Void-Fall Rescue (Sky Worlds): if a ground ally falls into the abyss, deal fall damage & rescue beside the hero!
+        if (!isFlier && !ally.isAssistFlying && adventurePlanet.isSkyWorld && allyGround <= skyVoidLimit) {
+          const anchor =
+            sampleGroundY(playerPos.x, playerPos.z, playerPos.y) > skyVoidLimit + 2.0
+              ? playerPos
+              : lastSafeIslandPos;
+          const fallPct =
+            adventurePlanet.voidFallDamagePct && adventurePlanet.voidFallDamagePct > 0
+              ? adventurePlanet.voidFallDamagePct
+              : 0.2;
+          const fallDmg = Math.max(10, Math.round(ally.maxHp * fallPct));
+          ally.hp = Math.max(0, ally.hp - fallDmg);
+          ally.hitFlash = 1.0;
+
+          // Pick a safe spot right next to the hero on the same island
+          let rx = anchor.x;
+          let rz = anchor.z;
+          let ry = sampleGroundY(anchor.x, anchor.z, anchor.y + 1.0);
+          const rescueAng = idx * 1.57 + 0.6;
+          const candX = anchor.x + Math.cos(rescueAng) * 2.1;
+          const candZ = anchor.z + Math.sin(rescueAng) * 2.1;
+          const candY = sampleGroundY(candX, candZ, anchor.y + 1.0);
+          if (candY > skyVoidLimit + 1.5) {
+            rx = candX;
+            rz = candZ;
+            ry = candY;
+          }
+          ally.pos.set(rx, ry, rz);
+          ally.nav = createAllyNavigationState(rx, rz);
+          spawnFloatingDamage(ally.pos, `-${fallDmg} (пропасть)`, '#fb7185');
+          spawnParticles(ally.pos.clone().add(new THREE.Vector3(0, 1.1, 0)), 12, '#38bdf8', 4.6, 0.85);
+          if (ally.hp <= 0) {
+            ally.alive = false;
+            ally.rig.root.visible = false;
+            showToast(`⚠ ${ally.name} упал в пропасть и пал в бою!`, 2.8);
+          } else {
+            showToast(`🌪 ${ally.name} упал в пропасть (-${fallDmg} HP) и возвращён к вам!`, 2.8);
+          }
+        } else if (isFlier) {
+          const baseAirY = typeof waterLevel === 'number' ? Math.max(allyGround, waterLevel + 0.6) : allyGround;
+          const targetAirY = baseAirY + mult.flightAltitude + Math.sin(elapsed * 2.8 + idx * 1.35) * 0.28;
           ally.pos.y = THREE.MathUtils.lerp(ally.pos.y, targetAirY, 1 - Math.exp(-5.5 * dt));
+        } else if (ally.isAssistFlying) {
+          // Wing-assisted flight over obstacles, ledges, or out of water onto dry islands!
+          ally.pos.y = THREE.MathUtils.lerp(ally.pos.y, navRes.desiredY, 1 - Math.exp(-6.5 * dt));
+        } else if (allyInWater && typeof waterLevel === 'number') {
+          const targetSwimY = Math.max(
+            allyGround + 0.35,
+            Math.min(waterLevel - 0.65, inWater ? playerPos.y + 0.2 : waterLevel - 0.75)
+          );
+          ally.pos.y = THREE.MathUtils.lerp(ally.pos.y, targetSwimY, 1 - Math.exp(-5.0 * dt));
         } else {
-          ally.pos.y = allyGround;
+          ally.pos.y = THREE.MathUtils.lerp(ally.pos.y, allyGround, 1 - Math.exp(-14.0 * dt));
         }
         ally.rig.root.position.copy(ally.pos);
         ally.rig.root.rotation.y = ally.yaw;
         const allyViewDist = Math.hypot(ally.pos.x - playerPos.x, ally.pos.z - playerPos.z);
-        ally.rig.root.visible = allyViewDist <= drawCaps.entityCullDist + 24;
+        ally.rig.root.visible = ally.alive && allyViewDist <= drawCaps.entityCullDist + 24;
         const animateAlly =
           ally.rig.root.visible &&
           (!activeGfx.simplifiedAnimations ||
             allyViewDist < drawCaps.animThrottleDist ||
             (gfxFrameTick + idx) % 3 === 0);
         if (animateAlly) {
+          const allyVisuallyFlying = isFlier || ally.isAssistFlying;
           ally.rig.update({
             moveSpeed: allySpeed,
             walkPhase: ally.walkPhase,
-            isSwimming: false,
-            isGrounded: !isFlier,
+            isSwimming: allyInWater && !allyVisuallyFlying,
+            isGrounded: !allyVisuallyFlying && !allyInWater,
             isGliding: false,
-            isFlying: isFlier,
+            isFlying: allyVisuallyFlying,
             isHovering: isFlier && allySpeed < 0.45,
             attackProgress: ally.attackAnim > 0 ? 1 - ally.attackAnim : 0,
             hitFlash: ally.hitFlash,
@@ -1978,27 +2332,36 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
         }
       }
 
-      // Separate ground allies so squadmates never stack on one spot
+      // Separate ground allies so squadmates never stack on one spot (and never get shoved off sky islands!)
       if (aliveAllies.length > 1) {
-        const sepList = [
-          { x: playerPos.x, z: playerPos.z, radius: 0.72, immovable: true },
-          ...aliveAllies
-            .filter((a) => !getSquadClassMultipliers(a.role).isFlying)
-            .map((a) => ({ x: a.pos.x, z: a.pos.z, radius: 0.68 })),
-        ];
-        separateActors2D(sepList, 2);
-        let sIdx = 1;
-        for (const a of aliveAllies) {
-          if (getSquadClassMultipliers(a.role).isFlying) continue;
-          a.pos.x = sepList[sIdx].x;
-          a.pos.z = sepList[sIdx].z;
-          a.rig.root.position.x = a.pos.x;
-          a.rig.root.position.z = a.pos.z;
-          sIdx++;
+        const groundAllies = aliveAllies.filter(
+          (a) => !getSquadClassMultipliers(a.role).isFlying && !a.isAssistFlying
+        );
+        if (groundAllies.length > 0) {
+          const sepList = [
+            { x: playerPos.x, z: playerPos.z, radius: 0.72, immovable: true },
+            ...groundAllies.map((a) => ({ x: a.pos.x, z: a.pos.z, radius: 0.68 })),
+          ];
+          separateActors2D(sepList, 2);
+          const skyVoidSepLimit = (adventurePlanet.voidFloorY ?? -14) + 2.8;
+          let sIdx = 1;
+          for (const a of groundAllies) {
+            const nx = sepList[sIdx].x;
+            const nz = sepList[sIdx].z;
+            const safeSky =
+              !adventurePlanet.isSkyWorld || sampleGroundY(nx, nz, a.pos.y) > skyVoidSepLimit;
+            if (safeSky) {
+              a.pos.x = nx;
+              a.pos.z = nz;
+              a.rig.root.position.x = a.pos.x;
+              a.rig.root.position.z = a.pos.z;
+            }
+            sIdx++;
+          }
         }
       }
 
-      // 4. UPDATE ADVENTURE PLANET WORLD LAYER (Boss phases, Safari waves, Puzzles, Traps, Turrets)
+      // 4. UPDATE ADVENTURE PLANET WORLD LAYER (Boss phases, Hazards, Waves, Puzzles, Traps, Turrets)
       if (adventureLayer) {
         const allyRefs: AdventureAllyTargetRef[] = allies
           .filter((a) => a.alive && a.hp > 0)
@@ -2011,7 +2374,16 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
             maxHp: a.maxHp,
             name: a.name,
           }));
-        adventureLayer.update(dt, elapsed, playerPos, playerYaw, allyRefs, vision.effectiveRangeMeters);
+        adventureLayer.update(
+          dt,
+          elapsed,
+          playerPos,
+          playerYaw,
+          allyRefs,
+          vision.effectiveRangeMeters,
+          keys.has('KeyE'),
+          m.derived.sprintSpeed
+        );
       }
 
       // 5. CO-OP REMOTE PLAYERS SYNC (when mission.room is active)
@@ -2233,25 +2605,65 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
           });
         }
 
-        // Look-at target badge for squadmates
-        getCrosshairRayDir(_camDir);
+        // Look-at target badge: prioritize hostiles (65m raycast + 3s last-damaged lock), fallback to squadmates
+        getHoverRayDir(_camDir);
         let bestLooked: LookedTargetInfo | null = null;
-        let bestAngle = 0.16;
-        for (const a of allies) {
-          if (!a.alive) continue;
-          _v2.set(a.pos.x - camera.position.x, a.pos.y + 1.1 - camera.position.y, a.pos.z - camera.position.z);
-          const len = _v2.length();
-          if (len < 1 || len > 28) continue;
-          _v2.divideScalar(len);
-          const ang = Math.acos(Math.max(-1, Math.min(1, _camDir.dot(_v2))));
-          if (ang < bestAngle) {
-            bestAngle = ang;
-            bestLooked = {
-              title: `${a.name} · ур.${a.level}`,
-              subtitle: `${SQUAD_CLASS_LABELS[a.role]} · ${getSquadRankTitle(a.level)}`,
-              hpPct: Math.round((a.hp / Math.max(1, a.maxHp)) * 100),
-              color: '#86efac',
-            };
+        const lookedHostile = adventureLayer
+          ? adventureLayer.getLookedHostile(camera.position, _camDir, 65)
+          : null;
+        if (lookedHostile) {
+          bestLooked = {
+            title: lookedHostile.name,
+            subtitle: lookedHostile.subtitle,
+            hp: lookedHostile.hp,
+            maxHp: lookedHostile.maxHp,
+            hpPct: Math.round((lookedHostile.hp / Math.max(1, lookedHostile.maxHp)) * 100),
+            color: lookedHostile.color,
+            isHostile: true,
+            isBoss: lookedHostile.isBoss,
+          };
+        } else {
+          let bestAngle = 0.16;
+          for (const a of allies) {
+            if (!a.alive) continue;
+            _v2.set(a.pos.x - camera.position.x, a.pos.y + 1.1 - camera.position.y, a.pos.z - camera.position.z);
+            const len = _v2.length();
+            if (len < 1 || len > 28) continue;
+            _v2.divideScalar(len);
+            const ang = Math.acos(Math.max(-1, Math.min(1, _camDir.dot(_v2))));
+            if (ang < bestAngle) {
+              bestAngle = ang;
+              bestLooked = {
+                title: `${a.name} · ур.${a.level}`,
+                subtitle: `${SQUAD_CLASS_LABELS[a.role]} · ${getSquadRankTitle(a.level)}`,
+                hp: Math.round(a.hp),
+                maxHp: Math.round(a.maxHp),
+                hpPct: Math.round((a.hp / Math.max(1, a.maxHp)) * 100),
+                color: '#86efac',
+                isHostile: false,
+              };
+            }
+          }
+        }
+
+        // Screen-space projected floating HP bars over wounded enemies, mini-bosses, turrets & generators
+        const worldHpBars: WorldHpBarItem[] = [];
+        if (adventureLayer) {
+          const damagedSources = adventureLayer.getVisibleDamagedHostiles(playerPos, 54);
+          for (let i = 0; i < damagedSources.length && worldHpBars.length < 16; i++) {
+            const src = damagedSources[i];
+            _v2.set(src.x, src.y, src.z);
+            const sp = projectToScreen(_v2);
+            if (!sp || sp.x < 24 || sp.x > wPx - 24 || sp.y < 36 || sp.y > hPx - 36) continue;
+            worldHpBars.push({
+              id: src.id,
+              name: src.name,
+              hp: src.hp,
+              maxHp: src.maxHp,
+              x: sp.x,
+              y: sp.y,
+              isMiniBoss: src.isMiniBoss,
+            });
           }
         }
 
@@ -2291,13 +2703,26 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
           guardActiveSec: state.guardShield.activeRemainingSec,
           guardCooldownSec: state.guardShield.cooldownRemainingSec,
           isFlying: isFlyingActive || isGlidingActive,
+          isSwimming: inWater,
+          isUnderwater,
+          oxygen: Math.round(oxygenState.oxygen),
+          inBubbleGeyser: oxygenState.inBubbleGeyser,
+          oxygenSuffocating: oxygenState.suffocating,
           reconCamActive: state.reconCamActive,
           cursorFree: state.cursorFree,
           playerStunTimer: state.playerStunTimer,
           playerPoisonTimer: state.playerPoisonTimer,
+          rationCharges: rationState.charges,
+          rationMaxCharges: rationState.maxCharges,
+          rationHealRemainingSec: rationState.activeTimer,
+          rationHealProgress:
+            rationState.totalDuration > 0 && rationState.activeTimer > 0
+              ? Math.max(0, Math.min(1, rationState.activeTimer / rationState.totalDuration))
+              : 0,
           hitmarkerActive: state.hitmarkerTimer > 0,
           rearDanger: false,
           lookedTarget: bestLooked,
+          worldHpBars,
           contextHint: advSnap?.contextHint ?? null,
           toast: state.toast,
           floatingDamages: projectedFloating,
@@ -2392,6 +2817,7 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
         onToggleReconCam={() => actionsRef.current.toggleReconCam()}
         onCycleMeleeWeapon={() => actionsRef.current.cycleMeleeWeapon()}
         onTriggerGuard={() => actionsRef.current.triggerGuard()}
+        onUseRation={() => actionsRef.current.useRation()}
         onTriggerInteract={() => actionsRef.current.interact()}
         onSquadCommand={(cmd) => actionsRef.current.setSquadCommand(cmd)}
         onCycleFormation={() => actionsRef.current.cycleFormation()}

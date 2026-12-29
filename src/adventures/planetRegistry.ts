@@ -8,6 +8,12 @@ export const ADVENTURE_PLANET_IDS: readonly AdventurePlanetId[] = [
   'p04_toxic_fortress',
   'p05_desert_safari',
   'p06_sky_islands_wings',
+  'p07_abyss_reef',
+  'p08_magma_caldera',
+  'p09_sunken_citadel',
+  'p10_shadow_catacombs',
+  'p11_aether_spires',
+  'p12_twin_colosseum',
 ] as const;
 
 type PlanetLoader = () => Promise<{ default: AdventurePlanetDefinition }>;
@@ -19,6 +25,12 @@ const PLANET_LOADERS: Record<AdventurePlanetId, PlanetLoader> = {
   p04_toxic_fortress: () => import('./planets/p04_toxic_fortress'),
   p05_desert_safari: () => import('./planets/p05_desert_safari'),
   p06_sky_islands_wings: () => import('./planets/p06_sky_islands_wings'),
+  p07_abyss_reef: () => import('./planets/p07_abyss_reef'),
+  p08_magma_caldera: () => import('./planets/p08_magma_caldera'),
+  p09_sunken_citadel: () => import('./planets/p09_sunken_citadel'),
+  p10_shadow_catacombs: () => import('./planets/p10_shadow_catacombs'),
+  p11_aether_spires: () => import('./planets/p11_aether_spires'),
+  p12_twin_colosseum: () => import('./planets/p12_twin_colosseum'),
 };
 
 export function isValidAdventurePlanetId(id: unknown): id is AdventurePlanetId {
@@ -28,7 +40,7 @@ export function isValidAdventurePlanetId(id: unknown): id is AdventurePlanetId {
 /**
  * Resolves which handcrafted planet module to load:
  * 1) Exact match on `mission.planetTemplateId` if provided and valid;
- * 2) Otherwise deterministic `Math.abs(mission.seed) % 6` across all 6 handcrafted planets!
+ * 2) Otherwise deterministic `Math.abs(mission.seed) % ADVENTURE_PLANET_IDS.length` across all 12 handcrafted planets!
  */
 export function resolvePlanetTemplateId(
   mission: Pick<SpaceToAdventureMission, 'planetTemplateId' | 'seed'>
@@ -46,7 +58,9 @@ export function resolvePlanetTemplateId(
  * when launched from Stage 3 so orbital metadata matches the landed surface seamlessly.
  */
 export async function loadAdventurePlanet(
-  missionOrId: AdventurePlanetId | Pick<SpaceToAdventureMission, 'planetTemplateId' | 'seed' | 'planetName' | 'gravity' | 'skyColor'>
+  missionOrId:
+    | AdventurePlanetId
+    | Pick<SpaceToAdventureMission, 'planetTemplateId' | 'seed' | 'planetName' | 'gravity' | 'skyColor'>
 ): Promise<AdventurePlanetDefinition> {
   const id: AdventurePlanetId =
     typeof missionOrId === 'string' ? missionOrId : resolvePlanetTemplateId(missionOrId);

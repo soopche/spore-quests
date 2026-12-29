@@ -64,6 +64,10 @@ export interface SpaceToAdventureMission {
   isHost?: boolean;
   playerName?: string;
   isLocalDevTest?: boolean;
+  /** Optional hero healing ration upgrade level (1..3 charges per mission) passed from Space (Stage 3). */
+  rationLevel?: 1 | 2 | 3;
+  /** Optional number of prior clears of this planet passed from Space (Stage 3) to spawn +2..8 replay enemies. */
+  clearCount?: number;
 }
 
 export interface AdventureToSpaceResult {
@@ -77,6 +81,10 @@ export interface AdventureToSpaceResult {
   capturedCreatures: string[];
   planetConquered: boolean;
   squadSurvivors: Stage2SquadExportItem[];
+  /** Optional echoed ration level (1..3) for Stage 3 telemetry/sync. */
+  rationLevel?: 1 | 2 | 3;
+  /** Optional updated clear count after this mission. */
+  clearCount?: number;
 }
 
 const VALID_BIOMES: AdventureBiome[] = ['lush', 'volcanic', 'ice', 'desert', 'toxic', 'crystal'];
@@ -249,6 +257,38 @@ export function parseSpaceMissionPayload(encoded: string): SpaceToAdventureMissi
       ? cleanText(obj.planetTemplateId, '', 48)
       : undefined;
 
+  const rawRation =
+    obj.rationLevel ??
+    obj.foodLevel ??
+    obj.healingFoodLevel ??
+    obj.healingRations ??
+    heroObj.rationLevel ??
+    heroObj.foodLevel;
+  const parsedRationNum =
+    typeof rawRation === 'number'
+      ? rawRation
+      : typeof rawRation === 'string' && rawRation.trim() !== ''
+        ? Number(rawRation)
+        : NaN;
+  const rationLevel: 1 | 2 | 3 | undefined = Number.isFinite(parsedRationNum)
+    ? (Math.max(1, Math.min(3, Math.round(parsedRationNum))) as 1 | 2 | 3)
+    : undefined;
+
+  const rawClear =
+    obj.clearCount ??
+    obj.planetClearCount ??
+    obj.clears ??
+    obj.timesCleared;
+  const parsedClearNum =
+    typeof rawClear === 'number'
+      ? rawClear
+      : typeof rawClear === 'string' && rawClear.trim() !== ''
+        ? Number(rawClear)
+        : NaN;
+  const clearCount: number | undefined = Number.isFinite(parsedClearNum)
+    ? Math.max(0, Math.min(999, Math.round(parsedClearNum)))
+    : undefined;
+
   return {
     mode: 'adventure',
     missionInstanceId: cleanText(obj.missionInstanceId, `mis_${Date.now()}`, 48),
@@ -278,6 +318,8 @@ export function parseSpaceMissionPayload(encoded: string): SpaceToAdventureMissi
         ? cleanText(obj.playerName, 'Игрок', 26)
         : undefined,
     isLocalDevTest: Boolean(obj.isLocalDevTest),
+    ...(rationLevel !== undefined ? { rationLevel } : {}),
+    ...(clearCount !== undefined ? { clearCount } : {}),
   };
 }
 

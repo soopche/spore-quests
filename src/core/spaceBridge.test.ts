@@ -291,12 +291,13 @@ test('buildAdventureResultUrl encodes #result= receipt with safe returnUrl fallb
   assert.equal(decoded.status, 'victory');
 });
 
-test('planetRegistry resolves planetTemplateId & seed % 6 deterministically and lazy-loads all 6 handcrafted planets', async () => {
-  assert.equal(ADVENTURE_PLANET_IDS.length, 6);
+test('planetRegistry resolves planetTemplateId & seed % 12 deterministically and lazy-loads all 12 handcrafted planets', async () => {
+  assert.equal(ADVENTURE_PLANET_IDS.length, 12);
   assert.equal(resolvePlanetTemplateId({ planetTemplateId: 'p06_sky_islands_wings', seed: 1 }), 'p06_sky_islands_wings');
   assert.equal(resolvePlanetTemplateId({ seed: 0 }), ADVENTURE_PLANET_IDS[0]);
   assert.equal(resolvePlanetTemplateId({ seed: 5 }), ADVENTURE_PLANET_IDS[5]);
-  assert.equal(resolvePlanetTemplateId({ seed: 11 }), ADVENTURE_PLANET_IDS[5]);
+  assert.equal(resolvePlanetTemplateId({ seed: 11 }), ADVENTURE_PLANET_IDS[11]);
+  assert.equal(resolvePlanetTemplateId({ seed: 17 }), ADVENTURE_PLANET_IDS[5]);
 
   for (const id of ADVENTURE_PLANET_IDS) {
     const planet = await loadAdventurePlanet(id);

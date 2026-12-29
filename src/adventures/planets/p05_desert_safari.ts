@@ -67,12 +67,12 @@ export const PLANET_DESERT_SAFARI: AdventurePlanetDefinition = {
   turrets: [],
   enemies: [
     { id: 'dune_alpha_0', name: 'Вожак Каньона (Альфа)', x: 0, z: -14, isElite: true, scale: 1.55, hp: 410, damage: 23 },
-    { id: 'dune_pred_1', name: 'Барханный Хищник', x: -26, z: -4, scale: 1.2, hp: 170, damage: 18 },
-    { id: 'dune_pred_2', name: 'Песчаный Сталкер', x: 26, z: -6, scale: 1.2, hp: 170, damage: 18 },
-    { id: 'dune_pred_3', name: 'Ядовитый Пескоплюй', x: -14, z: -34, isRanged: true, scale: 1.15, hp: 145, damage: 17 },
-    { id: 'dune_pred_4', name: 'Ядовитый Пескоплюй', x: 14, z: -34, isRanged: true, scale: 1.15, hp: 145, damage: 17 },
-    { id: 'dune_pred_5', name: 'Каньонный Охотник', x: -38, z: -34, scale: 1.24, hp: 185, damage: 19 },
-    { id: 'dune_pred_6', name: 'Каньонный Охотник', x: 38, z: -34, scale: 1.24, hp: 185, damage: 19 },
+    { id: 'dune_pred_1', name: 'Барханная Кобра', visualKind: 'serpent', isVenomous: true, x: -26, z: -4, scale: 1.26, hp: 170, damage: 18 },
+    { id: 'dune_pred_2', name: 'Пустынный Паук', visualKind: 'spider', isVenomous: true, x: 26, z: -6, scale: 1.22, hp: 170, damage: 18 },
+    { id: 'dune_pred_3', name: 'Ядовитый Пескоплюй', visualKind: 'spitter', x: -14, z: -34, isRanged: true, scale: 1.15, hp: 145, damage: 17 },
+    { id: 'dune_pred_4', name: 'Ядовитый Пескоплюй', visualKind: 'spitter', x: 14, z: -34, isRanged: true, scale: 1.15, hp: 145, damage: 17 },
+    { id: 'dune_pred_5', name: 'Песчаный Громила', visualKind: 'juggernaut', speed: 3.1, x: -38, z: -34, scale: 1.78, hp: 360, damage: 34 },
+    { id: 'dune_pred_6', name: 'Кочевник-Мечник', visualKind: 'humanoid_swordsman', x: 38, z: -34, scale: 1.24, hp: 195, damage: 21 },
   ],
   safariTargets: [
     { id: 'safari_1', speciesName: 'Дюнный Скорпид', x: -36, z: -32, maxHp: 210, speed: 6.8, accentColor: '#fbbf24' },

@@ -2,7 +2,7 @@ import { AdventurePlanetDefinition, AdventurePropSpec } from '../planetTypes';
 
 const skyProps: AdventurePropSpec[] = [
   // Lush flora & crystals perched right on top of the floating sky islands
-  { x: -8.5, z: 51, y: 0, scale: 1.15, rotY: 0.4, kind: 'flora' },
+  { x: -12.5, z: 43.5, y: 0, scale: 1.15, rotY: 0.4, kind: 'flora' },
   { x: 9.0, z: 51, y: 0, scale: 1.2, rotY: 1.8, kind: 'flora' },
   { x: -30, z: 18, y: 4.2, scale: 1.35, rotY: 0.9, kind: 'crystal' },
   { x: 30, z: 18, y: 4.8, scale: 1.35, rotY: 2.1, kind: 'flora' },
@@ -212,20 +212,20 @@ export const PLANET_SKY_ISLANDS_WINGS: AdventurePlanetDefinition = {
     { id: 'sky_turret_ne', x: 24, z: -27, y: 9.2, hp: 195, fireRange: 38 },
   ],
   enemies: [
-    // Sky Citadel Captain (Elite Guardian of the top relic island)
-    { id: 'sky_cap', name: 'Капитан Небесной Цитадели', x: 0, z: -36, y: 10.6, isElite: true, hasShield: true, scale: 1.62, hp: 560, damage: 24 },
+    // Sky Citadel Captain (Heavy Juggernaut Guardian of the top relic island)
+    { id: 'sky_cap', name: 'Титан Небесной Цитадели', visualKind: 'juggernaut', speed: 3.2, x: 0, z: -36, y: 10.6, isElite: true, hasShield: true, scale: 1.85, hp: 580, damage: 34 },
     // 6 Flying Aerial Hunters & Storm Harpies
-    { id: 'sky_f1', name: 'Небесный Охотник', x: -14, z: 8, y: 7.0, isFlying: true, isRanged: true, scale: 1.2, hp: 160, damage: 17 },
-    { id: 'sky_f2', name: 'Крылатый Страж Аэриса', x: 16, z: 6, y: 7.6, isFlying: true, isRanged: true, scale: 1.22, hp: 165, damage: 17 },
-    { id: 'sky_f3', name: 'Штормовой Гарпий', x: -34, z: -8, y: 10.2, isFlying: true, scale: 1.3, hp: 190, damage: 19 },
-    { id: 'sky_f4', name: 'Штормовой Гарпий', x: 34, z: -8, y: 10.6, isFlying: true, scale: 1.3, hp: 190, damage: 19 },
-    { id: 'sky_f5', name: 'Эфирный Снайпер', x: -12, z: -30, y: 12.2, isFlying: true, isRanged: true, scale: 1.22, hp: 170, damage: 18 },
-    { id: 'sky_f6', name: 'Эфирный Снайпер', x: 12, z: -30, y: 12.2, isFlying: true, isRanged: true, scale: 1.22, hp: 170, damage: 18 },
-    // 4 Island Ground Defenders
-    { id: 'sky_g1', name: 'Страж Западного Острова', x: -25, z: 18, y: 4.2, hasShield: true, scale: 1.26, hp: 210, damage: 19 },
-    { id: 'sky_g2', name: 'Страж Восточного Острова', x: 25, z: 18, y: 4.8, hasShield: true, scale: 1.26, hp: 210, damage: 19 },
-    { id: 'sky_g3', name: 'Дозорный Центрального Шпиля', x: 3, z: -1, y: 4.4, scale: 1.25, hp: 195, damage: 19 },
-    { id: 'sky_g4', name: 'Гвардеец Облачного Ключа', x: 29, z: -21, y: 9.2, hasShield: true, scale: 1.32, hp: 240, damage: 21 },
+    { id: 'sky_f1', name: 'Небесный Охотник', visualKind: 'flyer', x: -14, z: 8, y: 7.0, isFlying: true, isRanged: true, scale: 1.2, hp: 160, damage: 17 },
+    { id: 'sky_f2', name: 'Крылатый Страж Аэриса', visualKind: 'flyer', x: 16, z: 6, y: 7.6, isFlying: true, isRanged: true, scale: 1.22, hp: 165, damage: 17 },
+    { id: 'sky_f3', name: 'Штормовой Гарпий', visualKind: 'flyer', x: -34, z: -8, y: 10.2, isFlying: true, scale: 1.3, hp: 190, damage: 19 },
+    { id: 'sky_f4', name: 'Штормовой Гарпий', visualKind: 'flyer', x: 34, z: -8, y: 10.6, isFlying: true, scale: 1.3, hp: 190, damage: 19 },
+    { id: 'sky_f5', name: 'Эфирный Снайпер', visualKind: 'flyer', x: -12, z: -30, y: 12.2, isFlying: true, isRanged: true, scale: 1.22, hp: 170, damage: 18 },
+    { id: 'sky_f6', name: 'Эфирный Снайпер', visualKind: 'flyer', x: 12, z: -30, y: 12.2, isFlying: true, isRanged: true, scale: 1.22, hp: 170, damage: 18 },
+    // 4 Island Ground Defenders (Humanoid Swordsmen)
+    { id: 'sky_g1', name: 'Мечник Западного Острова', visualKind: 'humanoid_swordsman', x: -25, z: 18, y: 4.2, hasShield: true, scale: 1.26, hp: 210, damage: 19 },
+    { id: 'sky_g2', name: 'Мечник Восточного Острова', visualKind: 'humanoid_swordsman', x: 25, z: 18, y: 4.8, hasShield: true, scale: 1.26, hp: 210, damage: 19 },
+    { id: 'sky_g3', name: 'Дозорный-Мечник Шпиля', visualKind: 'humanoid_swordsman', x: 3, z: -1, y: 4.4, scale: 1.25, hp: 195, damage: 19 },
+    { id: 'sky_g4', name: 'Гвардеец Облачного Ключа', visualKind: 'humanoid_swordsman', x: 29, z: -21, y: 9.2, hasShield: true, scale: 1.32, hp: 240, damage: 21 },
   ],
   safariTargets: [],
   boss: null,

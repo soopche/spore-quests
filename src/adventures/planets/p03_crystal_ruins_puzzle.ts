@@ -78,21 +78,21 @@ export const PLANET_CRYSTAL_RUINS_PUZZLE: AdventurePlanetDefinition = {
   ],
   enemies: [
     // Vault & Temple Elites
-    { id: 'crys_cap', name: 'Верховный Страж Руин', x: 0, z: -4, isElite: true, hasShield: true, scale: 1.62, hp: 520, damage: 24 },
-    { id: 'crys_sent', name: 'Призматический Голем', x: 0, z: -18, isElite: true, hasShield: true, scale: 1.48, hp: 440, damage: 22 },
-    // Shielded Wardens guarding plates
-    { id: 'crys_g1', name: 'Щитоносец Храма', x: -22, z: 18, hasShield: true, scale: 1.24, hp: 210, damage: 19 },
-    { id: 'crys_g2', name: 'Щитоносец Храма', x: 22, z: 18, hasShield: true, scale: 1.24, hp: 210, damage: 19 },
-    { id: 'crys_g3', name: 'Кристальный Страж', x: -24, z: -26, hasShield: true, scale: 1.28, hp: 230, damage: 20 },
-    { id: 'crys_g4', name: 'Кристальный Страж', x: 24, z: -26, hasShield: true, scale: 1.28, hp: 230, damage: 20 },
+    { id: 'crys_cap', name: 'Кристальный Джаггернаут', visualKind: 'juggernaut', speed: 3.1, x: 0, z: -4, isElite: true, hasShield: true, scale: 1.85, hp: 560, damage: 38 },
+    { id: 'crys_sent', name: 'Призматический Голем', visualKind: 'juggernaut', speed: 3.2, x: 0, z: -18, isElite: true, hasShield: true, scale: 1.72, hp: 460, damage: 34 },
+    // Shielded Swordsmen guarding plates
+    { id: 'crys_g1', name: 'Мечник Храма', visualKind: 'humanoid_swordsman', x: -22, z: 18, hasShield: true, scale: 1.24, hp: 210, damage: 19 },
+    { id: 'crys_g2', name: 'Мечник Храма', visualKind: 'humanoid_swordsman', x: 22, z: 18, hasShield: true, scale: 1.24, hp: 210, damage: 19 },
+    { id: 'crys_g3', name: 'Кристальный Мечник', visualKind: 'humanoid_swordsman', x: -24, z: -26, hasShield: true, scale: 1.28, hp: 230, damage: 20 },
+    { id: 'crys_g4', name: 'Кристальный Мечник', visualKind: 'humanoid_swordsman', x: 24, z: -26, hasShield: true, scale: 1.28, hp: 230, damage: 20 },
     // Ranged Prism Snipers
-    { id: 'crys_s1', name: 'Призмо-Стрелок', x: -12, z: 10, isRanged: true, scale: 1.14, hp: 155, damage: 17 },
-    { id: 'crys_s2', name: 'Призмо-Стрелок', x: 12, z: 10, isRanged: true, scale: 1.14, hp: 155, damage: 17 },
-    { id: 'crys_s3', name: 'Лучевой Снайпер', x: 0, z: -32, isRanged: true, scale: 1.16, hp: 165, damage: 18 },
+    { id: 'crys_s1', name: 'Призмо-Стрелок', visualKind: 'spitter', x: -12, z: 10, isRanged: true, scale: 1.14, hp: 155, damage: 17 },
+    { id: 'crys_s2', name: 'Призмо-Стрелок', visualKind: 'spitter', x: 12, z: 10, isRanged: true, scale: 1.14, hp: 155, damage: 17 },
+    { id: 'crys_s3', name: 'Лучевой Снайпер', visualKind: 'spitter', x: 0, z: -32, isRanged: true, scale: 1.16, hp: 165, damage: 18 },
     // Flying Crystal Drones patrolling the sanctuary
-    { id: 'crys_d1', name: 'Кристальный Дрон', x: -18, z: -4, y: 5.5, isFlying: true, isRanged: true, scale: 1.12, hp: 145, damage: 16 },
-    { id: 'crys_d2', name: 'Кристальный Дрон', x: 18, z: -4, y: 5.8, isFlying: true, isRanged: true, scale: 1.12, hp: 145, damage: 16 },
-    { id: 'crys_d3', name: 'Осколочный Охотник', x: 0, z: 22, y: 5.0, isFlying: true, scale: 1.18, hp: 160, damage: 18 },
+    { id: 'crys_d1', name: 'Кристальный Дрон', visualKind: 'flyer', x: -18, z: -4, y: 5.5, isFlying: true, isRanged: true, scale: 1.12, hp: 145, damage: 16 },
+    { id: 'crys_d2', name: 'Кристальный Дрон', visualKind: 'flyer', x: 18, z: -4, y: 5.8, isFlying: true, isRanged: true, scale: 1.12, hp: 145, damage: 16 },
+    { id: 'crys_d3', name: 'Осколочный Охотник', visualKind: 'flyer', x: 0, z: 22, y: 5.0, isFlying: true, scale: 1.18, hp: 160, damage: 18 },
   ],
   safariTargets: [],
   boss: null,

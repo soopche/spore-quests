@@ -1,12 +1,43 @@
 import * as THREE from 'three';
 import {
+  AdventureBossSpec,
   AdventurePlanetDefinition,
   getAdventurePlanetGroundHeightAt,
 } from '../adventures/planetTypes';
 import {
+  TwinEnrageModifiers,
+  computeShadowBossWeakening,
+  createDefaultTwinModifiers,
+  evaluateRisingLava,
+  evaluateWindGust,
+  isShelteredFromWind,
+  triggerBrotherhoodRage,
+} from '../adventures/hazardMechanics';
+import {
+  BubbleGeyserRuntime,
+  CoolingValveRuntime,
+  LightAltarRuntime,
+  RisingLavaVisualsHandle,
+  SeaMineRuntime,
+  StaminaRingRuntime,
+  WaterVisualsHandle,
+  WindStreaksHandle,
+  buildBubbleGeysers,
+  buildCoolingValves,
+  buildLightAltars,
+  buildOceanVisuals,
+  buildRisingLavaVisuals,
+  buildSeaMines,
+  buildStaminaRings,
+  buildWindStreaks,
+} from './adventureHardcoreVisuals';
+import {
   ADVENTURE_BOSS_ARCHETYPES,
   AdventureBossArchetypeId,
   AdventureBossRuntime,
+  BOSS_POST_STRIKE_RECOVERY_SEC,
+  BOSS_SHADOW_TELEGRAPH_SEC,
+  BOSS_TELEPORT_COOLDOWN_SEC,
   applyDamageToAdventureBoss,
   createAdventureBossRuntime,
   stepAdventureBoss,
@@ -40,6 +71,11 @@ import {
 import { soundEngine } from './audio';
 import { BossRig, buildBossRig } from './bossMesh';
 import { buildWildCreatureMesh } from './creatureMesh';
+import { buildDiverseEnemyMesh } from './enemyModels';
+import {
+  EnemyVisualKind,
+  planPlanetRandomEncounters,
+} from '../adventures/questProgression';
 import { createGroundDetailTexture } from './glUtils';
 import {
   BaseFlagRig,
@@ -56,6 +92,20 @@ import {
   buildPuzzlePlateRig,
   buildRelicChestRig,
 } from './adventureProps';
+
+export interface AdventureBossHudEntry {
+  name: string;
+  title: string;
+  archetype: AdventureBossArchetypeId;
+  roleBadgeRu: string;
+  hp: number;
+  maxHp: number;
+  phase: 1 | 2 | 3;
+  maxPhases: 1 | 2 | 3;
+  meleeShieldActive: boolean;
+  warning: string | null;
+  enraged?: boolean;
+}
 
 export interface AdventureHudSnapshot {
   planetName: string;
@@ -77,24 +127,36 @@ export interface AdventureHudSnapshot {
   planetConquered: boolean;
   relics: string[];
   capturedCreatures: string[];
-  bossHud: {
-    name: string;
-    title: string;
-    archetype: AdventureBossArchetypeId;
-    roleBadgeRu: string;
-    hp: number;
-    maxHp: number;
-    phase: 1 | 2 | 3;
-    maxPhases: 1 | 2 | 3;
-    meleeShieldActive: boolean;
-    warning: string | null;
-  } | null;
+  bossHud: AdventureBossHudEntry | null;
+  bossHudList?: AdventureBossHudEntry[];
   safariWaveHud: {
     waveNumber: number;
     aliveCount: number;
     nextWaveInSec: number;
     elitesKilled: number;
   } | null;
+  colosseumWaveHud?: {
+    wave: number;
+    totalWaves: number;
+    aliveCount: number;
+  } | null;
+  lavaWarning?: {
+    text: string;
+    isDangerous: boolean;
+    progress: number;
+  } | null;
+  windHud?: {
+    active: boolean;
+    warning: boolean;
+    directionLabel: string;
+    secondsRemaining: number;
+    sheltered: boolean;
+  } | null;
+  valveHoldHud?: {
+    label: string;
+    progress: number;
+  } | null;
+  litAltarsCount?: number;
   labyrinthMinimap: LabyrinthMinimapSnapshot | null;
 }
 
@@ -134,6 +196,10 @@ export interface AdventureLayerCallbacks {
   stunPlayer?: (durationSec: number) => void;
   slowPlayer?: (durationSec: number) => void;
   stunAlly?: (allyId: string, durationSec: number) => void;
+  onRestoreStamina?: (amount: number) => void;
+  onPullPlayer?: (pullX: number, pullZ: number) => void;
+  onPoisonPlayer?: (durationSec: number, dps: number) => void;
+  onMiniBossKilled?: () => void;
 }
 
 interface WallRuntime {
@@ -155,19 +221,33 @@ interface WallRuntime {
 interface EnemyRuntime {
   id: string;
   name: string;
+  visualKind: EnemyVisualKind;
   isCommander: boolean;
   isRanged: boolean;
   isFlying: boolean;
+  isAquatic: boolean;
+  isShadowAssassin: boolean;
+  isHealer: boolean;
+  isVenomous: boolean;
+  isRandomMiniBoss: boolean;
   hasShield: boolean;
   isEliteAlpha: boolean;
   isVaultMiniBoss: boolean;
   isSafariWaveUnit: boolean;
+  isColosseumWaveUnit: boolean;
   eliteSkill?: 'splash_leap' | 'stun_charge';
   eliteSkillCd: number;
+  shadowBackhopCd: number;
+  provokedTimer: number;
+  attackAnimTimer: number;
+  healBeamMesh?: THREE.Mesh;
   x: number;
   y: number;
   baseY: number;
   z: number;
+  spawnX: number;
+  spawnY: number;
+  spawnZ: number;
   yaw: number;
   hp: number;
   maxHp: number;
@@ -178,6 +258,7 @@ interface EnemyRuntime {
   hitFlash: number;
   scale: number;
   mesh: THREE.Group;
+  updateAnim: (elapsed: number, speed: number, attackProgress: number) => void;
   dispose: () => void;
 }
 
@@ -271,6 +352,28 @@ function disposeObject3D(root: THREE.Object3D): void {
   mats.forEach((m) => m.dispose());
 }
 
+export interface AdventureLookedHostile {
+  id: string;
+  name: string;
+  subtitle: string;
+  hp: number;
+  maxHp: number;
+  color: string;
+  isBoss?: boolean;
+  isMiniBoss?: boolean;
+}
+
+export interface AdventureWorldHpBarSource {
+  id: string;
+  name: string;
+  hp: number;
+  maxHp: number;
+  x: number;
+  y: number;
+  z: number;
+  isMiniBoss?: boolean;
+}
+
 export interface AdventureWorldLayer {
   planet: AdventurePlanetDefinition;
   group: THREE.Group;
@@ -279,6 +382,21 @@ export interface AdventureWorldLayer {
   flyCeilingY: number | null;
   getGroundHeightAt: (x: number, z: number, refY?: number) => number;
   sampleUpdraftBoost: (pos: THREE.Vector3) => number;
+  isInsideBubbleGeyser: (pos: THREE.Vector3) => boolean;
+  sampleWindForce: (
+    pos: THREE.Vector3,
+    elapsed: number
+  ) => {
+    fx: number;
+    fz: number;
+    active: boolean;
+    warning: boolean;
+    sheltered: boolean;
+    directionLabel: string;
+    secondsRemaining: number;
+  };
+  getLitAltarsCount: () => number;
+  getAltarLightBoost: (pos: THREE.Vector3) => number;
   resolveWallCollision: (
     x: number,
     z: number,
@@ -286,6 +404,15 @@ export interface AdventureWorldLayer {
     radius: number
   ) => { x: number; z: number; collided: boolean };
   getAimTargetPoint: (origin: THREE.Vector3, dir: THREE.Vector3, maxRange: number) => THREE.Vector3 | null;
+  getLookedHostile: (
+    origin: THREE.Vector3,
+    dir: THREE.Vector3,
+    maxRange?: number
+  ) => AdventureLookedHostile | null;
+  getVisibleDamagedHostiles: (
+    playerPos: THREE.Vector3,
+    maxRange?: number
+  ) => AdventureWorldHpBarSource[];
   applyPlayerMeleeHit: (
     playerPos: THREE.Vector3,
     playerYaw: number,
@@ -303,7 +430,9 @@ export interface AdventureWorldLayer {
     playerPos: THREE.Vector3,
     playerYaw: number,
     allies: AdventureAllyTargetRef[],
-    visionHighlightRange: number
+    visionHighlightRange: number,
+    interactHeld?: boolean,
+    playerSprintSpeed?: number
   ) => void;
   getHudSnapshot: (playerPos: THREE.Vector3, playerYaw: number) => AdventureHudSnapshot;
   isObjectiveCompleted: () => boolean;
@@ -320,7 +449,8 @@ export function createAdventureWorldLayer(
   mission: SpaceToAdventureMission,
   playerPrimaryColor: string,
   isSoftwareGl: boolean,
-  cb: AdventureLayerCallbacks
+  cb: AdventureLayerCallbacks,
+  planetClearCount = 0
 ): AdventureWorldLayer {
   const group = new THREE.Group();
   scene.add(group);
@@ -403,10 +533,11 @@ export function createAdventureWorldLayer(
     extraMats.push(groundMat);
     const groundMesh = new THREE.Mesh(groundGeo, groundMat);
     groundMesh.rotation.x = -Math.PI / 2;
+    groundMesh.position.y = typeof planet.seabedY === 'number' ? planet.seabedY : 0;
     groundMesh.receiveShadow = true;
     group.add(groundMesh);
 
-    if (!isComplexLabyrinth) {
+    if (!isComplexLabyrinth && typeof planet.waterLevel !== 'number' && !planet.skipAutoCoverPillars) {
       const pathLen = Math.max(40, Math.min(72, effectivePlayerSpawn.z + 10));
       const pathGeo = new THREE.PlaneGeometry(7.2, pathLen);
       const pathMat = new THREE.MeshStandardMaterial({
@@ -526,6 +657,7 @@ export function createAdventureWorldLayer(
         extraGeos.push(boxGeo);
         const boxMesh = new THREE.Mesh(boxGeo, platMat);
         boxMesh.position.set(plat.x, plat.topY - plat.thickness * 0.5, plat.z);
+        if (plat.rotY) boxMesh.rotation.y = plat.rotY;
         boxMesh.receiveShadow = true;
         boxMesh.castShadow = !isSoftwareGl;
         group.add(boxMesh);
@@ -547,9 +679,14 @@ export function createAdventureWorldLayer(
   const walls: WallRuntime[] = [];
 
   // Instanced Biome Landmarks + Tactical Cover Pillars on non-sky, non-labyrinth, non-fortress arenas
-  if (!planet.isSkyWorld && !isComplexLabyrinth && planet.questType !== 'base_assault') {
+  if (
+    !planet.isSkyWorld &&
+    !isComplexLabyrinth &&
+    planet.questType !== 'base_assault' &&
+    !planet.skipAutoCoverPillars
+  ) {
     const scaleSpan = Math.max(1, effectiveArenaRadius / 68);
-    const coverSpots: Array<{ x: number; z: number; h: number; r: number }> = [
+    const rawCoverSpots: Array<{ x: number; z: number; h: number; r: number }> = [
       { x: -16 * scaleSpan, z: 12 * scaleSpan, h: 5.4, r: 2.1 },
       { x: 16 * scaleSpan, z: 12 * scaleSpan, h: 5.4, r: 2.1 },
       { x: -21 * scaleSpan, z: -8 * scaleSpan, h: 6.2, r: 2.3 },
@@ -557,6 +694,26 @@ export function createAdventureWorldLayer(
       { x: -13 * scaleSpan, z: -24 * scaleSpan, h: 5.8, r: 2.1 },
       { x: 13 * scaleSpan, z: -24 * scaleSpan, h: 5.8, r: 2.1 },
     ];
+    // Filter out any cover pillar that would overlap dropship, spawn, keys, relic, or planet walls
+    const coverSpots = rawCoverSpots.filter((c) => {
+      if (Math.hypot(c.x - effectiveDropshipPos.x, c.z - effectiveDropshipPos.z) < 12) return false;
+      if (Math.hypot(c.x - effectivePlayerSpawn.x, c.z - effectivePlayerSpawn.z) < 9) return false;
+      if (effectiveRelicPos && Math.hypot(c.x - effectiveRelicPos.x, c.z - effectiveRelicPos.z) < 8) {
+        return false;
+      }
+      for (const k of planet.keys) {
+        if (Math.hypot(c.x - k.x, c.z - k.z) < 7) return false;
+      }
+      for (const w of planet.walls) {
+        if (
+          Math.abs(c.x - w.x) < w.width * 0.5 + c.r + 1.5 &&
+          Math.abs(c.z - w.z) < w.depth * 0.5 + c.r + 1.5
+        ) {
+          return false;
+        }
+      }
+      return true;
+    });
     const pillarGeo = new THREE.CylinderGeometry(1.0, 1.24, 1.0, 7);
     const pillarMat = new THREE.MeshStandardMaterial({
       color: planet.rockHex,
@@ -1160,7 +1317,8 @@ export function createAdventureWorldLayer(
     }
 
     if (planet.flagPos) {
-      const domeGeo = new THREE.SphereGeometry(9.5, 22, 14, 0, Math.PI * 2, 0, Math.PI * 0.55);
+      const domeRadius = planet.id === 'p09_sunken_citadel' ? 21.5 : 9.5;
+      const domeGeo = new THREE.SphereGeometry(domeRadius, 24, 14, 0, Math.PI * 2, 0, Math.PI * 0.55);
       const domeMat = new THREE.MeshBasicMaterial({
         color: '#38bdf8',
         transparent: true,
@@ -1225,10 +1383,90 @@ export function createAdventureWorldLayer(
     }
   }
 
-  // 11) Enhanced Multi-Phase Adventure Super-Boss (HP x5, 4 Archetypes, Fair Telegraphs, Stuns, Acid Puddles)
-  let advBoss: AdventureBossRuntime | null = null;
-  let bossRig: BossRig | null = null;
-  let bossShieldDome: THREE.Mesh | null = null;
+  // 10d) Hardcore Pack Environmental Mechanics (Water, Geysers, Sea Mines, Rising Lava, Valves, Altars, Rings, Wind)
+  const oceanVisuals: WaterVisualsHandle | null =
+    typeof planet.waterLevel === 'number'
+      ? buildOceanVisuals(group, effectiveArenaRadius, planet.waterLevel, planet.seabedY ?? -14)
+      : null;
+
+  const bubbleGeyserPack =
+    planet.bubbleGeysers && planet.bubbleGeysers.length > 0
+      ? buildBubbleGeysers(group, planet.bubbleGeysers)
+      : null;
+  const bubbleGeysers: BubbleGeyserRuntime[] = bubbleGeyserPack?.runtimes ?? [];
+
+  const seaMinePack =
+    planet.seaMines && planet.seaMines.length > 0 ? buildSeaMines(group, planet.seaMines) : null;
+  const seaMines: SeaMineRuntime[] = seaMinePack?.runtimes ?? [];
+
+  const risingLavaVisuals: RisingLavaVisualsHandle | null = planet.risingLava
+    ? buildRisingLavaVisuals(group, effectiveArenaRadius, planet.risingLava.baseY)
+    : null;
+  let lastLavaPhase: string = 'calm';
+  let lavaBurnAccum = 0;
+  let lastLavaHud: AdventureHudSnapshot['lavaWarning'] = null;
+
+  const coolingValvePack =
+    planet.coolingValves && planet.coolingValves.length > 0
+      ? buildCoolingValves(group, planet.coolingValves)
+      : null;
+  const coolingValves: CoolingValveRuntime[] = coolingValvePack?.runtimes ?? [];
+  let activeValveHud: AdventureHudSnapshot['valveHoldHud'] = null;
+
+  const lightAltarPack =
+    planet.lightAltars && planet.lightAltars.length > 0
+      ? buildLightAltars(group, planet.lightAltars, planet.darknessMode?.altarLightRadius ?? 24)
+      : null;
+  const lightAltars: LightAltarRuntime[] = lightAltarPack?.runtimes ?? [];
+
+  const staminaRingPack =
+    planet.staminaRings && planet.staminaRings.length > 0
+      ? buildStaminaRings(group, planet.staminaRings)
+      : null;
+  const staminaRings: StaminaRingRuntime[] = staminaRingPack?.runtimes ?? [];
+
+  const windStreaks: WindStreaksHandle | null = planet.windGusts ? buildWindStreaks(group) : null;
+  let lastWindActive = false;
+  let lastWindHud: AdventureHudSnapshot['windHud'] = null;
+
+  // Shared Healer Green Beam geometry & material + Shadow Assassin glowing eyes
+  const sharedHealBeamGeo = new THREE.CylinderGeometry(0.11, 0.11, 1.0, 6);
+  const sharedHealBeamMat = new THREE.MeshBasicMaterial({
+    color: '#4ade80',
+    transparent: true,
+    opacity: 0.78,
+  });
+  const sharedShadowEyeGeo = new THREE.SphereGeometry(0.13, 8, 6);
+  const sharedShadowEyeMat = new THREE.MeshBasicMaterial({
+    color: '#f472b6',
+    fog: false,
+  });
+  const sharedHealerHaloGeo = new THREE.TorusGeometry(0.55, 0.08, 6, 16);
+  const sharedHealerHaloMat = new THREE.MeshBasicMaterial({
+    color: '#4ade80',
+  });
+  extraGeos.push(sharedHealBeamGeo, sharedShadowEyeGeo, sharedHealerHaloGeo);
+  extraMats.push(sharedHealBeamMat, sharedShadowEyeMat, sharedHealerHaloMat);
+
+  // 11) Enhanced Multi-Phase Adventure Super-Boss (Supports single boss OR simultaneous Twin Bosses with Brotherhood Rage!)
+  interface ManagedBossEntry {
+    slotId: '__adv_boss__' | '__adv_boss_2__';
+    spec: AdventureBossSpec;
+    runtime: AdventureBossRuntime;
+    rig: BossRig;
+    shieldDome: THREE.Mesh;
+    baseScale: number;
+    awakened: boolean;
+    enrage: TwinEnrageModifiers;
+    vanishTimer: number;
+    vanishCd: number;
+    whirlpoolCd: number;
+    whirlpoolActiveTimer: number;
+    archonDiveCd: number;
+  }
+
+  const managedBosses: ManagedBossEntry[] = [];
+  let bossesAwakened = !planet.bossTriggerMode || planet.bossTriggerMode === 'immediate';
 
   // Shared pooled geometries/materials for Boss Telegraphs, Expanding Rings & Acid Puddles (0 per-frame GC!)
   const sharedTelegraphDiscGeo = new THREE.CircleGeometry(1, 28);
@@ -1278,9 +1516,9 @@ export function createAdventureWorldLayer(
     acidPuddleMat
   );
 
-  // Pool of 12 telegraph circles + 4 shockwave rings + 8 acid puddles
+  // Pool of 20 telegraph circles + 6 shockwave rings + 8 acid puddles (supports Twin Bosses smoothly!)
   const telegraphPool: Array<{ disc: THREE.Mesh; ring: THREE.Mesh }> = [];
-  for (let i = 0; i < 12; i++) {
+  for (let i = 0; i < 20; i++) {
     const disc = new THREE.Mesh(sharedTelegraphDiscGeo, splashTelegraphMat);
     disc.rotation.x = -Math.PI / 2;
     disc.visible = false;
@@ -1291,7 +1529,7 @@ export function createAdventureWorldLayer(
     telegraphPool.push({ disc, ring });
   }
   const shockwavePool: THREE.Mesh[] = [];
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < 6; i++) {
     const swMesh = new THREE.Mesh(sharedTelegraphRingGeo, splashOutlineMat);
     swMesh.rotation.x = -Math.PI / 2;
     swMesh.visible = false;
@@ -1307,57 +1545,67 @@ export function createAdventureWorldLayer(
     puddlePool.push(pMesh);
   }
 
-  if (planet.boss) {
-    const bs = planet.boss;
-    advBoss = createAdventureBossRuntime({
-      id: bs.templateId,
-      name: `${bs.name} · ${planet.defaultPlanetName}`,
+  const bossSpecsToBuild: Array<{ slotId: '__adv_boss__' | '__adv_boss_2__'; spec: AdventureBossSpec }> =
+    planet.twinBoss
+      ? [
+          { slotId: '__adv_boss__', spec: planet.twinBoss[0] },
+          { slotId: '__adv_boss_2__', spec: planet.twinBoss[1] },
+        ]
+      : planet.boss
+        ? [{ slotId: '__adv_boss__', spec: planet.boss }]
+        : [];
+
+  for (const { slotId, spec: bs } of bossSpecsToBuild) {
+    const runtime = createAdventureBossRuntime({
+      id: `${bs.templateId}_${slotId}`,
+      name: planet.twinBoss ? bs.name : `${bs.name} · ${planet.defaultPlanetName}`,
       biome: planet.biome,
       seed: mission.seed || 1337,
       difficulty: diff,
       heroLevel,
       baseHp: bs.baseMaxHp,
       x: bs.homeX,
-      y: 0,
+      y: bs.homeY ?? 0,
       z: bs.homeZ,
       scale: Math.min(3.8, bs.baseScale + (diff - 1) * 0.08),
+      archetypeOverride: bs.archetypeOverride,
     });
-    const archMeta = ADVENTURE_BOSS_ARCHETYPES[advBoss.archetype];
+    const archMeta = ADVENTURE_BOSS_ARCHETYPES[runtime.archetype];
     const visualBossDef: BossDefinition = {
       id: bs.templateId,
-      name: advBoss.name,
-      title: archMeta.roleBadgeRu,
+      name: runtime.name,
+      title: bs.title || archMeta.roleBadgeRu,
       biomeLabel: BIOME_RU_LABELS[planet.biome] ?? planet.biome,
       homeX: bs.homeX,
       homeZ: bs.homeZ,
-      scale: advBoss.scale,
-      maxHp: advBoss.maxHp,
+      scale: runtime.scale,
+      maxHp: runtime.maxHp,
       armor: Math.round(bs.baseArmor + diff * 2),
       moveSpeed: archMeta.baseSpeed,
-      aggroRadius: 48,
-      leashRadius: 64,
-      meleeDamage: archMeta.baseMeleeDamage,
-      boulderDamage: 32,
-      chargeDamage: 36,
+      aggroRadius: 56,
+      leashRadius: 72,
+      meleeDamage: bs.baseMeleeDamage || archMeta.baseMeleeDamage,
+      boulderDamage: bs.baseBoulderDamage || 32,
+      chargeDamage: bs.baseChargeDamage || 36,
       boulderRadius: 4.8,
       chargeLength: 22,
       chargeWidth: 4.4,
       chargeSpeed: 16,
-      dnaReward: 200,
-      xpReward: 300,
-      primaryColor: archMeta.primaryColor,
-      secondaryColor: archMeta.secondaryColor,
-      accentColor: archMeta.accentColor,
+      dnaReward: 240,
+      xpReward: 340,
+      primaryColor: bs.primaryColor || archMeta.primaryColor,
+      secondaryColor: bs.secondaryColor || archMeta.secondaryColor,
+      accentColor: bs.accentColor || archMeta.accentColor,
       poiName: planet.title,
       dropPartId: 'special_shell_armor',
       dropPartLabel: planet.relicName,
     };
-    bossRig = buildBossRig(visualBossDef);
-    bossRig.root.position.set(advBoss.x, 0, advBoss.z);
-    group.add(bossRig.root);
+    const rig = buildBossRig(visualBossDef);
+    rig.root.position.set(runtime.x, runtime.y, runtime.z);
+    rig.root.visible = bossesAwakened;
+    group.add(rig.root);
 
-    // Artillery Leviathan Phase 2 Energy Shield Dome visual
-    const shieldGeo = new THREE.SphereGeometry(advBoss.scale * 1.45, 20, 14);
+    const shieldGeo = new THREE.SphereGeometry(runtime.scale * 1.45, 20, 14);
     const shieldMat = new THREE.MeshStandardMaterial({
       color: '#38bdf8',
       emissive: '#0284c7',
@@ -1369,11 +1617,45 @@ export function createAdventureWorldLayer(
     });
     extraGeos.push(shieldGeo);
     extraMats.push(shieldMat);
-    bossShieldDome = new THREE.Mesh(shieldGeo, shieldMat);
-    bossShieldDome.position.set(advBoss.x, advBoss.scale * 1.1, advBoss.z);
-    bossShieldDome.visible = false;
-    group.add(bossShieldDome);
+    const shieldDome = new THREE.Mesh(shieldGeo, shieldMat);
+    shieldDome.position.set(runtime.x, runtime.y + runtime.scale * 1.1, runtime.z);
+    shieldDome.visible = false;
+    group.add(shieldDome);
+
+    managedBosses.push({
+      slotId,
+      spec: bs,
+      runtime,
+      rig,
+      shieldDome,
+      baseScale: 1.0,
+      awakened: bossesAwakened,
+      enrage: createDefaultTwinModifiers(),
+      vanishTimer: 0,
+      vanishCd: 8.5,
+      whirlpoolCd: 9.0,
+      whirlpoolActiveTimer: 0,
+      archonDiveCd: 7.5,
+    });
   }
+
+  const awakenAllBosses = (announcement: string) => {
+    if (bossesAwakened) return;
+    bossesAwakened = true;
+    for (const mb of managedBosses) {
+      mb.awakened = true;
+      mb.rig.root.visible = true;
+      cb.spawnParticles(
+        new THREE.Vector3(mb.runtime.x, mb.runtime.y + 3.0, mb.runtime.z),
+        30,
+        mb.spec.accentColor || '#f43f5e',
+        8.5,
+        1.25
+      );
+    }
+    cb.showToast(announcement, 4.4);
+    soundEngine.play('dna');
+  };
 
   // 12) Enemy Units (Labyrinth 15 enemies, Planet enemies with 5x Commander HP, or Safari Wave enemies)
   const enemies: EnemyRuntime[] = [];
@@ -1455,6 +1737,8 @@ export function createAdventureWorldLayer(
     return shieldGroup;
   };
 
+  let randomMiniBossKills = 0;
+
   const spawnEnemyRuntime = (spec: {
     id: string;
     name: string;
@@ -1465,61 +1749,151 @@ export function createAdventureWorldLayer(
     damage: number;
     speed: number;
     scale: number;
+    visualKind?: EnemyVisualKind;
     isCommander?: boolean;
     isRanged?: boolean;
     isFlying?: boolean;
+    isAquatic?: boolean;
+    isShadowAssassin?: boolean;
+    isHealer?: boolean;
+    isVenomous?: boolean;
+    isRandomMiniBoss?: boolean;
     hasShield?: boolean;
     isEliteAlpha?: boolean;
     isVaultMiniBoss?: boolean;
     isSafariWaveUnit?: boolean;
+    isColosseumWaveUnit?: boolean;
     eliteSkill?: 'splash_leap' | 'stun_charge';
   }): EnemyRuntime => {
-    const archetype =
-      spec.isCommander || spec.isVaultMiniBoss || spec.isEliteAlpha
-        ? 'colossus_predator'
-        : spec.isFlying
-          ? 'sky_hunter'
-          : spec.isRanged
-            ? 'spitter'
-            : 'predator';
-    const built = buildWildCreatureMesh(archetype, {
-      primary: spec.isVaultMiniBoss
-        ? '#dc2626'
-        : spec.isEliteAlpha
-          ? '#f59e0b'
-          : spec.isCommander
-            ? '#ef4444'
-            : spec.isRanged
-              ? planet.accentHex
-              : planet.rockHex,
-      secondary: spec.isEliteAlpha || spec.isVaultMiniBoss ? '#fef08a' : planet.hazardHex,
-    });
+    const resolvedKind: EnemyVisualKind =
+      spec.visualKind ??
+      (spec.isShadowAssassin
+        ? 'shadow_assassin'
+        : spec.isHealer
+          ? 'healer'
+          : spec.isAquatic
+            ? 'aquatic'
+            : spec.isFlying
+              ? 'flyer'
+              : spec.isCommander || spec.isVaultMiniBoss
+                ? 'juggernaut'
+                : spec.isRanged
+                  ? 'spitter'
+                  : 'predator');
+
+    const primaryHex = spec.isShadowAssassin
+      ? '#121524'
+      : resolvedKind === 'spider'
+        ? '#1a1625'
+        : resolvedKind === 'serpent'
+          ? '#1e293b'
+          : resolvedKind === 'juggernaut'
+            ? spec.isRandomMiniBoss || spec.isCommander
+              ? '#7f1d1d'
+              : '#334155'
+            : resolvedKind === 'humanoid_swordsman'
+              ? spec.isRandomMiniBoss
+                ? '#7c2d12'
+                : '#273549'
+              : spec.isHealer
+                ? '#047857'
+                : spec.isAquatic
+                  ? '#0e7490'
+                  : spec.isVaultMiniBoss
+                    ? '#b91c1c'
+                    : spec.isEliteAlpha
+                      ? '#b45309'
+                      : spec.isRanged
+                        ? planet.accentHex
+                        : planet.rockHex;
+
+    const secondaryHex = spec.isVenomous || resolvedKind === 'spider'
+      ? '#84cc16'
+      : resolvedKind === 'serpent'
+        ? '#a855f7'
+        : spec.isHealer
+          ? '#a7f3d0'
+          : spec.isAquatic
+            ? '#67e8f9'
+            : spec.isRandomMiniBoss || spec.isEliteAlpha || spec.isVaultMiniBoss
+              ? '#fef08a'
+              : planet.hazardHex;
+
+    const accentHex = spec.isVenomous || resolvedKind === 'spider'
+      ? '#a3e635'
+      : spec.isShadowAssassin
+        ? '#c084fc'
+        : spec.isHealer
+          ? '#34d399'
+          : spec.isRandomMiniBoss
+            ? '#facc15'
+            : planet.accentHex;
+
+    const built = buildDiverseEnemyMesh(
+      resolvedKind,
+      {
+        primary: primaryHex,
+        secondary: secondaryHex,
+        accent: accentHex,
+      },
+      {
+        isMiniBoss: Boolean(spec.isRandomMiniBoss || spec.isVaultMiniBoss || spec.isCommander),
+      }
+    );
     built.root.scale.setScalar(spec.scale);
     built.root.position.set(spec.x, spec.y, spec.z);
 
     // Attach 3D beveled hexagonal composite shield to left forearm on shielded enemies
     if (spec.hasShield) {
-      const isLarge = Boolean(spec.isCommander || spec.isVaultMiniBoss || spec.isEliteAlpha);
+      const isLarge = Boolean(
+        spec.isCommander || spec.isVaultMiniBoss || spec.isEliteAlpha || spec.isRandomMiniBoss
+      );
       built.root.add(buildEnemyShieldRig(isLarge));
+    }
+
+    // Healer mobs: floating emerald crest halo + live 3D healing beam cylinder
+    let healBeamMesh: THREE.Mesh | undefined;
+    if (spec.isHealer) {
+      const halo = new THREE.Mesh(sharedHealerHaloGeo, sharedHealerHaloMat);
+      halo.rotation.x = Math.PI / 2;
+      halo.position.y = 2.25;
+      built.root.add(halo);
+      healBeamMesh = new THREE.Mesh(sharedHealBeamGeo, sharedHealBeamMat);
+      healBeamMesh.visible = false;
+      group.add(healBeamMesh);
     }
 
     group.add(built.root);
     const runtime: EnemyRuntime = {
       id: spec.id,
       name: spec.name,
+      visualKind: resolvedKind,
       isCommander: Boolean(spec.isCommander),
       isRanged: Boolean(spec.isRanged),
       isFlying: Boolean(spec.isFlying),
+      isAquatic: Boolean(spec.isAquatic),
+      isShadowAssassin: Boolean(spec.isShadowAssassin),
+      isHealer: Boolean(spec.isHealer),
+      isVenomous: Boolean(spec.isVenomous || resolvedKind === 'spider'),
+      isRandomMiniBoss: Boolean(spec.isRandomMiniBoss),
       hasShield: Boolean(spec.hasShield),
       isEliteAlpha: Boolean(spec.isEliteAlpha),
       isVaultMiniBoss: Boolean(spec.isVaultMiniBoss),
       isSafariWaveUnit: Boolean(spec.isSafariWaveUnit),
+      isColosseumWaveUnit: Boolean(spec.isColosseumWaveUnit),
       eliteSkill: spec.eliteSkill,
       eliteSkillCd: 4.5,
+      shadowBackhopCd: 0,
+      provokedTimer: 0,
+      attackAnimTimer: 0,
+      healBeamMesh,
       x: spec.x,
       y: spec.y,
       baseY: spec.y,
       z: spec.z,
+      spawnX: spec.x,
+      spawnY: spec.y,
+      spawnZ: spec.z,
       yaw: 0,
       hp: spec.hp,
       maxHp: spec.hp,
@@ -1530,34 +1904,147 @@ export function createAdventureWorldLayer(
       hitFlash: 0,
       scale: spec.scale,
       mesh: built.root,
+      updateAnim: built.updateAnim,
       dispose: () => {
         group.remove(built.root);
-        disposeObject3D(built.root);
+        if (healBeamMesh) group.remove(healBeamMesh);
+        // Dispose per-enemy materials without touching shared geometries or cached textures
+        const sharedSet = new Set<THREE.Material>(extraMats);
+        const matsToDispose = new Set<THREE.Material>();
+        built.root.traverse((obj) => {
+          const m = (obj as THREE.Mesh).material;
+          if (!m) return;
+          if (Array.isArray(m)) {
+            m.forEach((mat) => {
+              if (!sharedSet.has(mat)) matsToDispose.add(mat);
+            });
+          } else if (!sharedSet.has(m)) {
+            matsToDispose.add(m);
+          }
+        });
+        matsToDispose.forEach((mat) => mat.dispose());
       },
     };
     enemies.push(runtime);
     return runtime;
   };
 
+  // Colosseum 3-Wave Spawner (for p12_twin_colosseum)
+  let colosseumWave = 0;
+  const COLOSSEUM_TOTAL_WAVES = 3;
+  let colosseumNextWaveDelay = 1.4;
+
+  const spawnColosseumWave = (waveNum: number) => {
+    colosseumWave = waveNum;
+    const waveTemplates: Array<
+      Array<{
+        name: string;
+        visualKind: EnemyVisualKind;
+        ranged?: boolean;
+        shield?: boolean;
+        healer?: boolean;
+        elite?: boolean;
+        hp: number;
+        dmg: number;
+        speed?: number;
+        scale: number;
+      }>
+    > = [
+      // Wave 1: 2 Healers + 2 Swordsmen Shieldbearers + 2 Gladiators
+      [
+        { name: 'Жрец-Лекарь Арены', visualKind: 'healer', healer: true, hp: 185, dmg: 14, scale: 1.15 },
+        { name: 'Жрец-Лекарь Арены', visualKind: 'healer', healer: true, hp: 185, dmg: 14, scale: 1.15 },
+        { name: 'Мечник-Щитоносец', visualKind: 'humanoid_swordsman', shield: true, hp: 280, dmg: 22, scale: 1.28 },
+        { name: 'Мечник-Щитоносец', visualKind: 'humanoid_swordsman', shield: true, hp: 280, dmg: 22, scale: 1.28 },
+        { name: 'Гладиатор Колизея', visualKind: 'spitter', ranged: true, hp: 190, dmg: 20, scale: 1.18 },
+        { name: 'Гладиатор Колизея', visualKind: 'spitter', ranged: true, hp: 190, dmg: 20, scale: 1.18 },
+      ],
+      // Wave 2: 2 Healers + 2 Swordsmen + 1 Juggernaut + 2 Snipers + 1 Elite Champion
+      [
+        { name: 'Жрец-Лекарь Арены', visualKind: 'healer', healer: true, hp: 215, dmg: 16, scale: 1.18 },
+        { name: 'Жрец-Лекарь Арены', visualKind: 'healer', healer: true, hp: 215, dmg: 16, scale: 1.18 },
+        { name: 'Железный Мечник', visualKind: 'humanoid_swordsman', shield: true, hp: 330, dmg: 25, scale: 1.32 },
+        { name: 'Железный Мечник', visualKind: 'humanoid_swordsman', shield: true, hp: 330, dmg: 25, scale: 1.32 },
+        { name: 'Медленный Колосс Арены', visualKind: 'juggernaut', shield: true, hp: 430, dmg: 38, speed: 3.1, scale: 1.52 },
+        { name: 'Копьеметатель Арены', visualKind: 'spitter', ranged: true, hp: 210, dmg: 23, scale: 1.2 },
+        { name: 'Копьеметатель Арены', visualKind: 'spitter', ranged: true, hp: 210, dmg: 23, scale: 1.2 },
+        { name: 'Чемпион-Мечник Волны', visualKind: 'humanoid_swordsman', elite: true, shield: true, hp: 460, dmg: 30, scale: 1.46 },
+      ],
+      // Wave 3: 3 Healers + 2 Heavy Juggernauts + 2 Snipers + 2 Elites
+      [
+        { name: 'Верховный Лекарь Арены', visualKind: 'healer', healer: true, hp: 245, dmg: 18, scale: 1.22 },
+        { name: 'Верховный Лекарь Арены', visualKind: 'healer', healer: true, hp: 245, dmg: 18, scale: 1.22 },
+        { name: 'Верховный Лекарь Арены', visualKind: 'healer', healer: true, hp: 245, dmg: 18, scale: 1.22 },
+        { name: 'Колосс-Молотобоец', visualKind: 'juggernaut', shield: true, hp: 460, dmg: 42, speed: 3.0, scale: 1.55 },
+        { name: 'Колосс-Молотобоец', visualKind: 'juggernaut', shield: true, hp: 460, dmg: 42, speed: 3.0, scale: 1.55 },
+        { name: 'Снайпер Колизея', visualKind: 'spitter', ranged: true, hp: 230, dmg: 25, scale: 1.22 },
+        { name: 'Снайпер Колизея', visualKind: 'spitter', ranged: true, hp: 230, dmg: 25, scale: 1.22 },
+        { name: 'Элитный Мечник Арены', visualKind: 'humanoid_swordsman', elite: true, hp: 480, dmg: 32, scale: 1.48 },
+        { name: 'Элитный Штурмовик Арены', visualKind: 'humanoid_swordsman', elite: true, shield: true, hp: 510, dmg: 32, scale: 1.48 },
+      ],
+    ];
+    const list = waveTemplates[Math.min(waveTemplates.length - 1, waveNum - 1)];
+    list.forEach((item, idx) => {
+      const ang = (idx / list.length) * Math.PI * 2 + waveNum * 0.4;
+      const dist = item.healer ? 22 : 17;
+      const sx = Math.cos(ang) * dist;
+      const sz = -4 + Math.sin(ang) * dist;
+      spawnEnemyRuntime({
+        id: `col_w${waveNum}_${idx}`,
+        name: item.name,
+        visualKind: item.visualKind,
+        x: sx,
+        y: 0.12,
+        z: sz,
+        hp: Math.round(item.hp * diffMult),
+        damage: Math.round(item.dmg * (0.9 + (diff - 1) * 0.14)),
+        speed: item.speed ?? (item.healer ? 5.2 : item.shield ? 4.9 : 6.1),
+        scale: item.scale,
+        isRanged: Boolean(item.ranged),
+        isHealer: Boolean(item.healer),
+        hasShield: Boolean(item.shield),
+        isEliteAlpha: Boolean(item.elite),
+        isColosseumWaveUnit: true,
+        eliteSkill: item.elite ? (item.shield ? 'stun_charge' : 'splash_leap') : undefined,
+      });
+      cb.spawnParticles(new THREE.Vector3(sx, 1.4, sz), 14, item.healer ? '#4ade80' : '#f59e0b', 6.0, 0.9);
+    });
+    cb.showToast(
+      `⚔ КОЛИЗЕЙ · Волна ${waveNum}/${COLOSSEUM_TOTAL_WAVES}! Убивайте зелёных лекарей первыми!`,
+      4.0
+    );
+  };
+
   if (labyrinthLayout) {
-    for (const le of labyrinthLayout.enemies) {
+    labyrinthLayout.enemies.forEach((le, idx) => {
+      const labKind: EnemyVisualKind = le.isVaultMiniBoss
+        ? 'juggernaut'
+        : le.isRanged
+          ? 'spitter'
+          : idx % 3 === 0
+            ? 'humanoid_swordsman'
+            : idx % 3 === 1
+              ? 'serpent'
+              : 'spider';
       spawnEnemyRuntime({
         id: le.id,
         name: le.name,
+        visualKind: labKind,
         x: le.x,
         y: 0,
         z: le.z,
         hp: le.hp,
         damage: le.damage,
-        speed: le.isVaultMiniBoss ? 5.1 : le.isRanged ? 4.8 : 5.6,
+        speed: le.isVaultMiniBoss ? 3.5 : le.isRanged ? 4.8 : 5.6,
         scale: le.scale,
         isCommander: le.isVaultMiniBoss,
         isRanged: le.isRanged,
+        isVenomous: labKind === 'spider',
         hasShield: le.hasShield,
         isVaultMiniBoss: le.isVaultMiniBoss,
         eliteSkill: le.isVaultMiniBoss ? 'splash_leap' : undefined,
       });
-    }
+    });
   } else {
     for (const e of planet.enemies) {
       const isCmd = Boolean(e.isCommander);
@@ -1569,19 +2056,38 @@ export function createAdventureWorldLayer(
               (1 + Math.min(0.08, Math.max(0, heroLevel - 1) * 0.005))
           )
         : Math.round(e.hp * diffMult);
+      const defaultSpd =
+        e.visualKind === 'juggernaut'
+          ? 3.1
+          : e.isShadowAssassin
+            ? 7.8
+            : e.isAquatic
+              ? 7.2
+              : e.isFlying
+                ? 6.4
+                : isCmd
+                  ? 5.3
+                  : isElite
+                    ? 5.9
+                    : 5.8;
       spawnEnemyRuntime({
         id: e.id,
         name: e.name,
+        visualKind: e.visualKind,
         x: e.x,
         y: e.y ?? 0,
         z: e.z,
         hp: hpScaled,
         damage: Math.round(e.damage * (0.85 + (diff - 1) * 0.14)),
-        speed: e.isFlying ? 6.4 : isCmd ? 5.3 : isElite ? 5.9 : 5.8,
+        speed: e.speed ?? defaultSpd,
         scale: isCmd ? Math.max(1.95, e.scale) : e.scale,
         isCommander: isCmd,
         isRanged: Boolean(e.isRanged),
         isFlying: Boolean(e.isFlying),
+        isAquatic: Boolean(e.isAquatic),
+        isShadowAssassin: Boolean(e.isShadowAssassin),
+        isHealer: Boolean(e.isHealer),
+        isVenomous: Boolean(e.isVenomous),
         hasShield: Boolean(e.hasShield || isCmd),
         isEliteAlpha: isElite,
         eliteSkill: isCmd
@@ -1595,7 +2101,7 @@ export function createAdventureWorldLayer(
     }
   }
 
-  // Local telegraphs used by Vault Mini-Boss, Base Commander & Safari Elite Alphas
+  // Local telegraphs used by Vault Mini-Boss, Base Commander, Shadow Lord & Safari Elite Alphas
   const eliteTelegraphs: LocalEliteTelegraph[] = [];
   const spawnEliteTelegraph = (
     x: number,
@@ -1604,7 +2110,8 @@ export function createAdventureWorldLayer(
     radius: number,
     kind: 'splash' | 'stun',
     damage: number,
-    stunSec: number
+    stunSec: number,
+    duration = 1.1
   ) => {
     const m = new THREE.Mesh(
       sharedTelegraphDiscGeo,
@@ -1620,7 +2127,7 @@ export function createAdventureWorldLayer(
       z,
       radius,
       kind,
-      duration: 1.1,
+      duration,
       elapsed: 0,
       damage,
       stunSec,
@@ -1859,6 +2366,133 @@ export function createAdventureWorldLayer(
     return { x: rx, z: rz, collided };
   };
 
+  // Random Encounters & Replay Scaling (0..3 new enemies on 1st drop, +2..8 on cleared planet + chance of random Mini-Boss)
+  const encounterRngSeed =
+    ((mission.seed || 1337) ^ Math.floor(Date.now() / 1000) ^ ((planetClearCount + 1) * 2654435761)) >>> 0;
+  const randomEncounterPlan = planPlanetRandomEncounters({
+    planetId: planet.id,
+    seed: encounterRngSeed,
+    clearCount: planetClearCount,
+    difficulty: diff,
+  });
+
+  const pickSafeRandomSpawnPos = (
+    isAquaticBonus: boolean,
+    isFlyingBonus: boolean,
+    attemptSeedIdx: number
+  ): { x: number; y: number; z: number } | null => {
+    const skyPlatforms = planet.isSkyWorld
+      ? planet.platforms.filter((p) => p.shape === 'circle' && p.id !== planet.platforms[0]?.id)
+      : [];
+    for (let attempt = 0; attempt < 26; attempt++) {
+      let cx = 0;
+      let cy = 0;
+      let cz = 0;
+      if (planet.isSkyWorld && skyPlatforms.length > 0) {
+        const plat = skyPlatforms[(attemptSeedIdx + attempt) % skyPlatforms.length];
+        const rMax = Math.max(2.2, (plat.radius ?? 8) * 0.55);
+        const ang = rng() * Math.PI * 2;
+        const dist = rng() * rMax;
+        cx = plat.x + Math.cos(ang) * dist;
+        cz = plat.z + Math.sin(ang) * dist;
+        cy = plat.topY + (isFlyingBonus ? 4.5 : 0.05);
+      } else if (labyrinthLayout && labyrinthLayout.enemies.length > 0) {
+        const anchor = labyrinthLayout.enemies[(attemptSeedIdx + attempt) % labyrinthLayout.enemies.length];
+        cx = anchor.x + (rng() - 0.5) * 4.5;
+        cz = anchor.z + (rng() - 0.5) * 4.5;
+        cy = 0;
+      } else if (typeof planet.waterLevel === 'number' && isAquaticBonus) {
+        const ang = rng() * Math.PI * 2;
+        const r = 18 + rng() * Math.max(12, effectiveArenaRadius - 30);
+        cx = Math.cos(ang) * r;
+        cz = Math.sin(ang) * r;
+        cy = Math.min(planet.waterLevel - 2.4, (planet.seabedY ?? -14) * 0.45);
+      } else {
+        const ang = rng() * Math.PI * 2;
+        const maxR = Math.max(22, effectiveArenaRadius - 14);
+        const minR = Math.min(18, maxR * 0.45);
+        const r = minR + rng() * (maxR - minR);
+        cx = Math.cos(ang) * r;
+        cz = Math.sin(ang) * r;
+        cy = getGroundHeightAt(cx, cz, 2);
+      }
+
+      if (Math.hypot(cx - effectiveDropshipPos.x, cz - effectiveDropshipPos.z) < 17) continue;
+      if (Math.hypot(cx - effectivePlayerSpawn.x, cz - effectivePlayerSpawn.z) < 15) continue;
+      if (planet.isSkyWorld && !isFlyingBonus && cy <= (planet.voidFloorY ?? -14) + 3.0) continue;
+      if (
+        typeof planet.waterLevel === 'number' &&
+        !isAquaticBonus &&
+        !isFlyingBonus &&
+        cy < planet.waterLevel - 0.5
+      ) {
+        continue;
+      }
+      const wallTest = resolveWallCollision(cx, cz, cy, 1.4);
+      if (wallTest.collided) continue;
+      return { x: cx, y: isFlyingBonus ? Math.max(cy + 4.5, 5.5) : cy, z: cz };
+    }
+    return null;
+  };
+
+  let spawnedRandomCount = 0;
+  let spawnedRandomMiniBossName: string | null = null;
+  randomEncounterPlan.bonusEnemies.forEach((bonus, idx) => {
+    const pos = pickSafeRandomSpawnPos(Boolean(bonus.isAquatic), Boolean(bonus.isFlying), idx);
+    if (!pos) return;
+    spawnedRandomCount += 1;
+    if (bonus.isMiniBoss) spawnedRandomMiniBossName = bonus.name;
+    spawnEnemyRuntime({
+      id: bonus.id,
+      name: bonus.name,
+      visualKind: bonus.visualKind,
+      x: pos.x,
+      y: pos.y,
+      z: pos.z,
+      hp: Math.round(bonus.hp * diffMult),
+      damage: Math.round(bonus.damage * (0.9 + (diff - 1) * 0.14)),
+      speed: bonus.speed,
+      scale: bonus.scale,
+      isRanged: bonus.isRanged,
+      isFlying: bonus.isFlying,
+      isAquatic: bonus.isAquatic,
+      isVenomous: bonus.isVenomous,
+      isRandomMiniBoss: bonus.isMiniBoss,
+      hasShield: bonus.hasShield,
+      isEliteAlpha: bonus.isMiniBoss,
+      eliteSkill: bonus.eliteSkill,
+    });
+  });
+
+  if (spawnedRandomCount > 0) {
+    const prefix =
+      planetClearCount > 0
+        ? `⚡ Повторный визит (×${planetClearCount}): +${spawnedRandomCount} новых врагов!`
+        : `🎲 Случайная угроза: +${spawnedRandomCount} врагов на планете!`;
+    const bossTag = spawnedRandomMiniBossName ? ` Обнаружен ${spawnedRandomMiniBossName}!` : '';
+    cb.showToast(`${prefix}${bossTag}`, 4.2);
+  }
+
+  // Track the last damaged hostile for 3.0s so the target HP plate stays readable during combat
+  let lastDamagedHostile: {
+    id: string;
+    kind: 'enemy' | 'boss' | 'turret' | 'generator';
+    timer: number;
+  } | null = null;
+
+  const describeEnemySubtitle = (e: EnemyRuntime): string => {
+    const lvlTag = `Ур.${diff}`;
+    if (e.isCommander) return `${lvlTag} · Командир цитадели`;
+    if (e.isVaultMiniBoss || e.isRandomMiniBoss) return `${lvlTag} · Мини-босс`;
+    if (e.isVenomous) return `${lvlTag} · Ядовитый враг`;
+    if (e.isHealer) return `${lvlTag} · Целитель`;
+    if (e.isRanged) return `${lvlTag} · Стрелок`;
+    if (e.isFlying) return `${lvlTag} · Летун`;
+    if (e.isAquatic) return `${lvlTag} · Глубинный враг`;
+    if (e.isEliteAlpha) return `${lvlTag} · Элита`;
+    return `${lvlTag} · Враг`;
+  };
+
   const damageEnemy = (
     e: EnemyRuntime,
     dmg: number,
@@ -1872,6 +2506,14 @@ export function createAdventureWorldLayer(
     const effectiveDmg = Math.max(1, Math.round(dmg * mult));
     e.hp = Math.max(0, e.hp - effectiveDmg);
     e.hitFlash = 0.2;
+    lastDamagedHostile = { id: e.id, kind: 'enemy', timer: 3.0 };
+    // Provoke mob immediately on ranged or melee damage so sniped enemies ALWAYS retaliate!
+    e.provokedTimer = 22.0;
+    for (const allyE of enemies) {
+      if (allyE.alive && allyE !== e && Math.hypot(allyE.x - e.x, allyE.z - e.z) <= 14) {
+        allyE.provokedTimer = Math.max(allyE.provokedTimer, 16.0);
+      }
+    }
     cb.spawnParticles(
       new THREE.Vector3(e.x, e.y + 1.2, e.z),
       7,
@@ -1888,6 +2530,7 @@ export function createAdventureWorldLayer(
     if (e.hp <= 0) {
       e.alive = false;
       e.mesh.visible = false;
+      if (e.healBeamMesh) e.healBeamMesh.visible = false;
       kills += 1;
       if (e.isSafariWaveUnit && safariWaveState) {
         safariWaveState.totalWaveKills += 1;
@@ -1896,6 +2539,12 @@ export function createAdventureWorldLayer(
       if (e.isVaultMiniBoss) {
         bossDefeatedFlag = true;
         cb.showToast('Хранитель Хранилища повержен!', 3.2);
+      }
+      if (e.isRandomMiniBoss) {
+        randomMiniBossKills += 1;
+        cb.onMiniBossKilled?.();
+        cb.showToast(`★ ${e.name} повержен! Получен бонус к наградам и очкам пайка!`, 3.8);
+        soundEngine.play('dna');
       }
       cb.spawnParticles(new THREE.Vector3(e.x, e.y + 1.2, e.z), 16, '#fb923c', 6.5, 1.0);
       if (e.isCommander) checkBaseAssaultVictory();
@@ -1906,6 +2555,7 @@ export function createAdventureWorldLayer(
   const damageGenerator = (g: ShieldGeneratorRuntime, dmg: number): boolean => {
     if (g.destroyed) return false;
     g.hp = Math.max(0, g.hp - dmg);
+    lastDamagedHostile = { id: g.id, kind: 'generator', timer: 3.0 };
     cb.spawnParticles(new THREE.Vector3(g.x, g.y + 2.4, g.z), 9, '#38bdf8', 5.5, 0.85);
     cb.spawnFloatingDamage(new THREE.Vector3(g.x, g.y + 3.4, g.z), `-${Math.round(dmg)}`, '#7dd3fc');
     cb.onHitConfirm();
@@ -1931,6 +2581,7 @@ export function createAdventureWorldLayer(
   const damageTurret = (t: (typeof turrets)[number], dmg: number): boolean => {
     if (t.destroyed) return false;
     t.hp = Math.max(0, t.hp - dmg);
+    lastDamagedHostile = { id: t.id, kind: 'turret', timer: 3.0 };
     cb.spawnParticles(new THREE.Vector3(t.x, t.y + 1.8, t.z), 8, '#f97316', 5.0, 0.75);
     cb.spawnFloatingDamage(new THREE.Vector3(t.x, t.y + 2.6, t.z), `-${Math.round(dmg)}`, '#fb923c');
     cb.onHitConfirm();
@@ -1940,6 +2591,15 @@ export function createAdventureWorldLayer(
       kills += 1;
       cb.showToast('Вражеская турель уничтожена!', 2.2);
       checkBaseAssaultVictory();
+      if (
+        planet.bossTriggerMode === 'after_turrets' &&
+        !bossesAwakened &&
+        turrets.every((it) => it.destroyed)
+      ) {
+        awakenAllBosses(
+          '⚡ ВСЕ 4 ТУРЕЛИ ШПИЛЕЙ УНИЧТОЖЕНЫ! Крылатый Архонт пикирует с небес!'
+        );
+      }
     }
     return true;
   };
@@ -1960,39 +2620,100 @@ export function createAdventureWorldLayer(
     return true;
   };
 
-  const damageBoss = (dmg: number, source: 'melee' | 'ranged'): boolean => {
-    if (!advBoss || !advBoss.alive) return false;
-    const res = applyDamageToAdventureBoss(advBoss, dmg, source);
+  const tintBossEnraged = (rig: BossRig) => {
+    rig.root.traverse((obj) => {
+      const m = (obj as THREE.Mesh).material;
+      if (m && 'emissive' in m) {
+        const std = m as THREE.MeshStandardMaterial;
+        std.emissive.set('#dc2626');
+        std.emissiveIntensity = Math.max(std.emissiveIntensity, 0.95);
+      }
+    });
+  };
+
+  const damageBoss = (
+    mb: ManagedBossEntry,
+    dmg: number,
+    source: 'melee' | 'ranged'
+  ): boolean => {
+    if (!mb.awakened || !mb.runtime.alive || mb.vanishTimer > 0) return false;
+    let adjustedDmg = dmg;
+    if (mb.spec.specialty === 'shadow_lord' && lightAltars.length > 0) {
+      const litCount = lightAltars.filter((a) => a.lit).length;
+      const weak = computeShadowBossWeakening(litCount, lightAltars.length);
+      adjustedDmg = Math.max(1, Math.round(dmg * weak.damageTakenMult));
+    }
+    const res = applyDamageToAdventureBoss(mb.runtime, adjustedDmg, source);
+    lastDamagedHostile = { id: mb.slotId, kind: 'boss', timer: 3.0 };
     cb.spawnParticles(
-      new THREE.Vector3(advBoss.x, advBoss.y + 2.5, advBoss.z),
+      new THREE.Vector3(mb.runtime.x, mb.runtime.y + 2.5, mb.runtime.z),
       10,
-      advBoss.meleeShieldActive && source === 'melee' ? '#38bdf8' : '#f43f5e',
+      mb.runtime.meleeShieldActive && source === 'melee' ? '#38bdf8' : '#f43f5e',
       6.0,
       0.95
     );
     cb.spawnFloatingDamage(
-      new THREE.Vector3(advBoss.x, advBoss.y + 4.4, advBoss.z),
-      advBoss.meleeShieldActive && source === 'melee'
+      new THREE.Vector3(mb.runtime.x, mb.runtime.y + 4.4, mb.runtime.z),
+      mb.runtime.meleeShieldActive && source === 'melee'
         ? `-${res.applied} (щит)`
         : `-${res.applied}`,
-      advBoss.meleeShieldActive && source === 'melee' ? '#7dd3fc' : '#fda4af'
+      mb.runtime.meleeShieldActive && source === 'melee' ? '#7dd3fc' : '#fda4af'
     );
     cb.onHitConfirm();
-    if (res.phaseChanged && advBoss.castHint) {
-      cb.showToast(`ФАЗА ${advBoss.phase}/${advBoss.maxPhases}! ${advBoss.castHint}`, 3.5);
+    if (res.phaseChanged && mb.runtime.castHint) {
+      cb.showToast(`ФАЗА ${mb.runtime.phase}/${mb.runtime.maxPhases}! ${mb.runtime.castHint}`, 3.5);
     }
     if (res.defeated) {
       kills += 1;
-      bossDefeatedFlag = true;
-      objectiveCompleted = true;
-      if (bossRig) bossRig.root.visible = false;
-      if (bossShieldDome) bossShieldDome.visible = false;
-      if (!relics.includes(planet.relicName)) relics.push(planet.relicName);
-      cb.showToast(
-        `Супер-Босс повержен! Трофей «${planet.relicName}» ваш — вернитесь к кораблю!`,
-        4.6
+      mb.rig.root.visible = false;
+      mb.shieldDome.visible = false;
+      cb.spawnParticles(
+        new THREE.Vector3(mb.runtime.x, mb.runtime.y + 2.6, mb.runtime.z),
+        34,
+        '#f43f5e',
+        9.0,
+        1.3
       );
-      soundEngine.play('dna');
+
+      // Twin Boss «Братская ярость»: when one twin falls, the survivor clears CC, grows +15%, glows red, gains +35% speed & damage!
+      const aliveOthers = managedBosses.filter((b) => b !== mb && b.awakened && b.runtime.alive);
+      if (aliveOthers.length > 0) {
+        for (const other of aliveOthers) {
+          if (!other.enrage.enraged) {
+            other.enrage = triggerBrotherhoodRage();
+            other.runtime.meleeShieldActive = false;
+            other.runtime.meleeCd = Math.min(other.runtime.meleeCd, 0.35);
+            other.runtime.specialCd = Math.min(other.runtime.specialCd, 1.0);
+            tintBossEnraged(other.rig);
+            cb.spawnParticles(
+              new THREE.Vector3(other.runtime.x, other.runtime.y + 3.0, other.runtime.z),
+              32,
+              '#dc2626',
+              9.5,
+              1.35
+            );
+            cb.showToast(
+              `🔥 БРАТСКАЯ ЯРОСТЬ! ${other.runtime.name} впадает в бешенство (+35% скорость и урон)!`,
+              4.6
+            );
+            soundEngine.play('dna');
+          }
+        }
+      } else {
+        bossDefeatedFlag = true;
+        objectiveCompleted = true;
+        if (!relics.includes(planet.relicName)) relics.push(planet.relicName);
+        if (planet.bonusRelicName && !relics.includes(planet.bonusRelicName)) {
+          relics.push(planet.bonusRelicName);
+        }
+        cb.showToast(
+          planet.twinBoss
+            ? `Близнецы Колизея повержены! Трофеи «${planet.relicName}» ваши — вернитесь к кораблю!`
+            : `Супер-Босс повержен! Трофей «${planet.relicName}» ваш — вернитесь к кораблю!`,
+          4.6
+        );
+        soundEngine.play('dna');
+      }
     }
     return true;
   };
@@ -2038,6 +2759,68 @@ export function createAdventureWorldLayer(
       }
       return 0;
     },
+    isInsideBubbleGeyser(pos) {
+      for (const bg of bubbleGeysers) {
+        const dXZ = Math.hypot(pos.x - bg.spec.x, pos.z - bg.spec.z);
+        if (
+          dXZ <= bg.spec.radius &&
+          pos.y >= bg.spec.y - 1.5 &&
+          pos.y <= bg.spec.y + bg.spec.height + 1.5
+        ) {
+          return true;
+        }
+      }
+      return false;
+    },
+    sampleWindForce(pos, elapsed) {
+      if (!planet.windGusts) {
+        return {
+          fx: 0,
+          fz: 0,
+          active: false,
+          warning: false,
+          sheltered: false,
+          directionLabel: '',
+          secondsRemaining: 0,
+        };
+      }
+      const w = evaluateWindGust(elapsed, planet.windGusts);
+      const sheltered = isShelteredFromWind(
+        pos.x,
+        pos.z,
+        w.dirX,
+        w.dirZ,
+        walls
+          .filter((wl) => !wl.destroyed && pos.y <= wl.baseY + wl.height + 0.5)
+          .map((wl) => ({ x: wl.x, z: wl.z, halfW: wl.halfW, halfD: wl.halfD }))
+      );
+      return {
+        fx: sheltered ? 0 : w.dirX * w.force,
+        fz: sheltered ? 0 : w.dirZ * w.force,
+        active: w.active,
+        warning: w.warning,
+        sheltered,
+        directionLabel: w.directionLabel,
+        secondsRemaining: w.secondsRemaining,
+      };
+    },
+    getLitAltarsCount() {
+      return lightAltars.filter((a) => a.lit).length;
+    },
+    getAltarLightBoost(pos) {
+      let litCount = 0;
+      let nearestProximity = 0;
+      const baseReach = Math.max(36, (planet.darknessMode?.altarLightRadius ?? 28) * 1.45);
+      for (const a of lightAltars) {
+        if (!a.lit) continue;
+        litCount += 1;
+        const d = Math.hypot(pos.x - a.spec.x, pos.z - a.spec.z);
+        if (d < baseReach) {
+          nearestProximity = Math.max(nearestProximity, 1 - d / baseReach);
+        }
+      }
+      return Math.min(1, litCount * 0.22 + nearestProximity * 0.72);
+    },
     resolveWallCollision,
 
     getAimTargetPoint(origin, dir, maxRange) {
@@ -2059,8 +2842,15 @@ export function createAdventureWorldLayer(
         }
       };
 
-      if (advBoss && advBoss.alive) {
-        testSphere(advBoss.x, advBoss.y + 2.6, advBoss.z, advBoss.scale * 1.35);
+      for (const mb of managedBosses) {
+        if (mb.awakened && mb.runtime.alive && mb.vanishTimer <= 0) {
+          testSphere(
+            mb.runtime.x,
+            mb.runtime.y + 2.6,
+            mb.runtime.z,
+            mb.runtime.scale * 1.35 * mb.enrage.scaleMult
+          );
+        }
       }
       for (const e of enemies) {
         if (e.alive) testSphere(e.x, e.y + 1.2 * e.scale, e.z, 1.35 * e.scale);
@@ -2078,6 +2868,199 @@ export function createAdventureWorldLayer(
         if (!w.destroyed && w.destructible) testSphere(w.x, w.baseY + 2.0, w.z, 2.8);
       }
       return bestPoint;
+    },
+
+    getLookedHostile(origin, dir, maxRange = 65) {
+      let bestDist = maxRange;
+      let best: AdventureLookedHostile | null = null;
+
+      const testCandidate = (
+        cx: number,
+        cy: number,
+        cz: number,
+        rad: number,
+        info: AdventureLookedHostile
+      ) => {
+        const vx = cx - origin.x;
+        const vy = cy - origin.y;
+        const vz = cz - origin.z;
+        const proj = vx * dir.x + vy * dir.y + vz * dir.z;
+        if (proj < 1.0 || proj > bestDist) return;
+        const px = origin.x + dir.x * proj;
+        const py = origin.y + dir.y * proj;
+        const pz = origin.z + dir.z * proj;
+        const dSq = (px - cx) ** 2 + (py - cy) ** 2 + (pz - cz) ** 2;
+        // Slight angular forgiveness at distance so hovering moving mobs up to 65m feels crisp
+        const effectiveRad = rad + Math.min(1.15, proj * 0.022);
+        if (dSq <= effectiveRad * effectiveRad) {
+          bestDist = proj;
+          best = info;
+        }
+      };
+
+      for (const mb of managedBosses) {
+        if (mb.awakened && mb.runtime.alive && mb.vanishTimer <= 0) {
+          testCandidate(
+            mb.runtime.x,
+            mb.runtime.y + 2.6,
+            mb.runtime.z,
+            mb.runtime.scale * 1.45 * mb.enrage.scaleMult,
+            {
+              id: mb.slotId,
+              name: mb.runtime.name,
+              subtitle: `Ур.${diff} · Босс · Фаза ${mb.runtime.phase}/${mb.runtime.maxPhases}`,
+              hp: Math.max(0, Math.round(mb.runtime.hp)),
+              maxHp: Math.max(1, Math.round(mb.runtime.maxHp)),
+              color: '#fda4af',
+              isBoss: true,
+            }
+          );
+        }
+      }
+
+      for (const e of enemies) {
+        if (!e.alive) continue;
+        testCandidate(e.x, e.y + 1.25 * e.scale, e.z, 1.4 * e.scale, {
+          id: e.id,
+          name: e.name,
+          subtitle: describeEnemySubtitle(e),
+          hp: Math.max(0, Math.round(e.hp)),
+          maxHp: Math.max(1, Math.round(e.maxHp)),
+          color: e.isVaultMiniBoss || e.isRandomMiniBoss || e.isCommander ? '#fbbf24' : '#fda4af',
+          isMiniBoss: Boolean(e.isVaultMiniBoss || e.isRandomMiniBoss || e.isCommander),
+        });
+      }
+
+      for (const t of turrets) {
+        if (t.destroyed) continue;
+        testCandidate(t.x, t.y + 1.6, t.z, 1.95, {
+          id: t.id,
+          name: 'Турель обороны',
+          subtitle: `Ур.${diff} · Турель`,
+          hp: Math.max(0, Math.round(t.hp)),
+          maxHp: Math.max(1, Math.round(t.maxHp)),
+          color: '#fb923c',
+        });
+      }
+
+      for (const g of shieldGenerators) {
+        if (g.destroyed) continue;
+        testCandidate(g.x, g.y + 2.4, g.z, 2.35, {
+          id: g.id,
+          name: g.name,
+          subtitle: `Ур.${diff} · Генератор щита`,
+          hp: Math.max(0, Math.round(g.hp)),
+          maxHp: Math.max(1, Math.round(g.maxHp)),
+          color: '#38bdf8',
+        });
+      }
+
+      if (best) return best;
+
+      // Fallback: show last damaged living hostile for 3.0s so combat target HP stays visible
+      if (lastDamagedHostile && lastDamagedHostile.timer > 0) {
+        const ref = lastDamagedHostile;
+        if (ref.kind === 'boss') {
+          const mb = managedBosses.find((b) => b.slotId === ref.id);
+          if (mb && mb.awakened && mb.runtime.alive && mb.vanishTimer <= 0) {
+            return {
+              id: mb.slotId,
+              name: mb.runtime.name,
+              subtitle: `Ур.${diff} · Босс · Фаза ${mb.runtime.phase}/${mb.runtime.maxPhases}`,
+              hp: Math.max(0, Math.round(mb.runtime.hp)),
+              maxHp: Math.max(1, Math.round(mb.runtime.maxHp)),
+              color: '#fda4af',
+              isBoss: true,
+            };
+          }
+        } else if (ref.kind === 'enemy') {
+          const e = enemies.find((it) => it.id === ref.id);
+          if (e && e.alive) {
+            return {
+              id: e.id,
+              name: e.name,
+              subtitle: describeEnemySubtitle(e),
+              hp: Math.max(0, Math.round(e.hp)),
+              maxHp: Math.max(1, Math.round(e.maxHp)),
+              color: e.isVaultMiniBoss || e.isRandomMiniBoss || e.isCommander ? '#fbbf24' : '#fda4af',
+              isMiniBoss: Boolean(e.isVaultMiniBoss || e.isRandomMiniBoss || e.isCommander),
+            };
+          }
+        } else if (ref.kind === 'turret') {
+          const t = turrets.find((it) => it.id === ref.id);
+          if (t && !t.destroyed) {
+            return {
+              id: t.id,
+              name: 'Турель обороны',
+              subtitle: `Ур.${diff} · Турель`,
+              hp: Math.max(0, Math.round(t.hp)),
+              maxHp: Math.max(1, Math.round(t.maxHp)),
+              color: '#fb923c',
+            };
+          }
+        } else if (ref.kind === 'generator') {
+          const g = shieldGenerators.find((it) => it.id === ref.id);
+          if (g && !g.destroyed) {
+            return {
+              id: g.id,
+              name: g.name,
+              subtitle: `Ур.${diff} · Генератор щита`,
+              hp: Math.max(0, Math.round(g.hp)),
+              maxHp: Math.max(1, Math.round(g.maxHp)),
+              color: '#38bdf8',
+            };
+          }
+        }
+      }
+
+      return null;
+    },
+
+    getVisibleDamagedHostiles(playerPos, maxRange = 54) {
+      const out: AdventureWorldHpBarSource[] = [];
+      for (const e of enemies) {
+        if (!e.alive || e.hp >= e.maxHp) continue;
+        const d = Math.hypot(e.x - playerPos.x, e.z - playerPos.z);
+        if (d > maxRange) continue;
+        out.push({
+          id: e.id,
+          name: e.name,
+          hp: Math.max(0, Math.round(e.hp)),
+          maxHp: Math.max(1, Math.round(e.maxHp)),
+          x: e.x,
+          y: e.y + 2.25 * e.scale + 0.35,
+          z: e.z,
+          isMiniBoss: Boolean(e.isVaultMiniBoss || e.isRandomMiniBoss || e.isCommander),
+        });
+      }
+      for (const t of turrets) {
+        if (t.destroyed || t.hp >= t.maxHp) continue;
+        if (Math.hypot(t.x - playerPos.x, t.z - playerPos.z) > maxRange) continue;
+        out.push({
+          id: t.id,
+          name: 'Турель',
+          hp: Math.max(0, Math.round(t.hp)),
+          maxHp: Math.max(1, Math.round(t.maxHp)),
+          x: t.x,
+          y: t.y + 3.1,
+          z: t.z,
+        });
+      }
+      for (const g of shieldGenerators) {
+        if (g.destroyed || g.hp >= g.maxHp) continue;
+        if (Math.hypot(g.x - playerPos.x, g.z - playerPos.z) > maxRange) continue;
+        out.push({
+          id: g.id,
+          name: g.name,
+          hp: Math.max(0, Math.round(g.hp)),
+          maxHp: Math.max(1, Math.round(g.maxHp)),
+          x: g.x,
+          y: g.y + 4.0,
+          z: g.z,
+          isMiniBoss: true,
+        });
+      }
+      return out;
     },
 
     applyPlayerMeleeHit(playerPos, playerYaw, range, coneDeg, damage) {
@@ -2116,8 +3099,16 @@ export function createAdventureWorldLayer(
           if (damageWall(w, damage * 1.15)) hit = true;
         }
       }
-      if (advBoss && advBoss.alive && inArc(advBoss.x, advBoss.z, advBoss.scale * 1.25)) {
-        if (damageBoss(damage, 'melee')) hit = true;
+      for (const mb of managedBosses) {
+        if (
+          mb.awakened &&
+          mb.runtime.alive &&
+          mb.vanishTimer <= 0 &&
+          Math.abs(mb.runtime.y - playerPos.y) < 5.5 &&
+          inArc(mb.runtime.x, mb.runtime.z, mb.runtime.scale * 1.25 * mb.enrage.scaleMult)
+        ) {
+          if (damageBoss(mb, damage, 'melee')) hit = true;
+        }
       }
       for (const s of safariList) {
         if (!s.captured && inArc(s.x, s.z, 1.4)) {
@@ -2144,10 +3135,15 @@ export function createAdventureWorldLayer(
         return false;
       }
 
-      if (advBoss && advBoss.alive) {
-        const dBoss = Math.hypot(pos.x - advBoss.x, pos.z - advBoss.z);
-        if (dBoss <= advBoss.scale * 1.35 && Math.abs(pos.y - (advBoss.y + 2.4)) < 3.8) {
-          return damageBoss(damage, 'ranged');
+      for (const mb of managedBosses) {
+        if (mb.awakened && mb.runtime.alive && mb.vanishTimer <= 0) {
+          const dBoss = Math.hypot(pos.x - mb.runtime.x, pos.z - mb.runtime.z);
+          if (
+            dBoss <= mb.runtime.scale * 1.35 * mb.enrage.scaleMult &&
+            Math.abs(pos.y - (mb.runtime.y + 2.4)) < 4.2
+          ) {
+            return damageBoss(mb, damage, 'ranged');
+          }
         }
       }
       for (const e of enemies) {
@@ -2201,11 +3197,20 @@ export function createAdventureWorldLayer(
       let best: AdventureHostileTarget | null = null;
       let bestD = range;
 
-      if (advBoss && advBoss.alive) {
-        const d = Math.hypot(advBoss.x - x, advBoss.z - z);
-        if (d < bestD) {
-          bestD = d;
-          best = { id: '__adv_boss__', kind: 'boss', x: advBoss.x, y: advBoss.y, z: advBoss.z, dist: d };
+      for (const mb of managedBosses) {
+        if (mb.awakened && mb.runtime.alive && mb.vanishTimer <= 0) {
+          const d = Math.hypot(mb.runtime.x - x, mb.runtime.z - z);
+          if (d < bestD) {
+            bestD = d;
+            best = {
+              id: mb.slotId,
+              kind: 'boss',
+              x: mb.runtime.x,
+              y: mb.runtime.y,
+              z: mb.runtime.z,
+              dist: d,
+            };
+          }
         }
       }
       for (const e of enemies) {
@@ -2239,7 +3244,8 @@ export function createAdventureWorldLayer(
     },
 
     damageHostileById(id, damage) {
-      if (id === '__adv_boss__') return damageBoss(damage, 'melee');
+      const bossEntry = managedBosses.find((mb) => mb.slotId === id);
+      if (bossEntry) return damageBoss(bossEntry, damage, 'melee');
       const enemy = enemies.find((e) => e.id === id);
       if (enemy) return damageEnemy(enemy, damage, 'melee');
       const gen = shieldGenerators.find((g) => g.id === id);
@@ -2261,11 +3267,48 @@ export function createAdventureWorldLayer(
         };
       }
 
+      // Light Altars (p10_shadow_catacombs)
+      for (const altar of lightAltars) {
+        if (
+          !altar.lit &&
+          Math.hypot(playerPos.x - altar.spec.x, playerPos.z - altar.spec.z) < 5.0 &&
+          Math.abs(playerPos.y - altar.spec.y) < 3.6
+        ) {
+          altar.lit = true;
+          altar.light.intensity = 52;
+          altar.crystalMat.color.set('#fef9c3');
+          altar.crystalMat.emissive.set('#fbbf24');
+          altar.crystalMat.emissiveIntensity = 2.4;
+          altar.beaconMesh.visible = true;
+          altar.haloMesh.visible = true;
+          const litCount = lightAltars.filter((a) => a.lit).length;
+          cb.spawnParticles(
+            new THREE.Vector3(altar.spec.x, altar.spec.y + 2.4, altar.spec.z),
+            26,
+            '#fde047',
+            7.2,
+            1.1
+          );
+          soundEngine.play('dna');
+          if (litCount >= lightAltars.length && planet.bossTriggerMode === 'after_altars') {
+            awakenAllBosses(
+              '✨ ВСЕ 3 АЛТАРЯ СВЕТА ЗАЖЖЕНЫ! Владыка Теней ослаблен и выходит из мрака!'
+            );
+          } else {
+            cb.showToast(
+              `✨ ${altar.spec.label} зажжён (${litCount}/${lightAltars.length})! Сектор освещён, тень слабеет!`,
+              3.4
+            );
+          }
+          return { handled: true };
+        }
+      }
+
       for (const k of keyStates) {
         if (
           !k.activated &&
-          Math.hypot(playerPos.x - k.x, playerPos.z - k.z) < 4.8 &&
-          Math.abs(playerPos.y - k.y) < 3.6
+          Math.hypot(playerPos.x - k.x, playerPos.z - k.z) < 5.2 &&
+          Math.abs(playerPos.y - k.y) < 4.2
         ) {
           k.activated = true;
           collectedKeyIds.add(k.id);
@@ -2274,10 +3317,16 @@ export function createAdventureWorldLayer(
           cb.showToast(`Активирован ${k.label} (${count}/${keyStates.length})!`, 2.6);
           soundEngine.play('pickup');
           if (count >= keyStates.length) {
-            relicUnlocked = true;
-            relicRig?.setUnlocked(true);
-            cb.showToast('Все ключи активированы! Хранилище реликвии открыто!', 3.6);
-            soundEngine.play('dna');
+            if (planet.bossTriggerMode === 'after_keys') {
+              awakenAllBosses(
+                '🌊 ВСЕ 3 ЖЕМЧУЖНЫХ КЛЮЧА АКТИВИРОВАНЫ! Из бездны пробуждается Морской Левиафан!'
+              );
+            } else {
+              relicUnlocked = true;
+              relicRig?.setUnlocked(true);
+              cb.showToast('Все ключи активированы! Хранилище реликвии открыто!', 3.6);
+              soundEngine.play('dna');
+            }
           }
           return { handled: true };
         }
@@ -2333,10 +3382,236 @@ export function createAdventureWorldLayer(
       return { handled: false };
     },
 
-    update(dt, elapsed, playerPos, _playerYaw, allies, visionHighlightRange) {
+    update(
+      dt,
+      elapsed,
+      playerPos,
+      _playerYaw,
+      allies,
+      visionHighlightRange,
+      interactHeld = false,
+      playerSprintSpeed = 6.2
+    ) {
+      if (lastDamagedHostile) {
+        lastDamagedHostile.timer = Math.max(0, lastDamagedHostile.timer - dt);
+        if (lastDamagedHostile.timer <= 0) lastDamagedHostile = null;
+      }
+
       // Reveal labyrinth fog of war around player
       if (labyrinthLayout && labyrinthExplored) {
         revealLabyrinthFog(labyrinthLayout, labyrinthExplored, playerPos.x, playerPos.z);
+      }
+
+      // Hardcore Pack Environmental Mechanics
+      oceanVisuals?.update(elapsed, playerPos);
+      bubbleGeyserPack?.update(elapsed);
+
+      // Blinking Proximity Sea Mines (p09_sunken_citadel)
+      for (const sm of seaMines) {
+        sm.rearmCd = Math.max(0, sm.rearmCd - dt);
+        sm.root.position.y = sm.spec.y + Math.sin(elapsed * 2.1 + sm.spec.x) * 0.22;
+        const d3 = Math.hypot(
+          playerPos.x - sm.spec.x,
+          playerPos.y - sm.spec.y,
+          playerPos.z - sm.spec.z
+        );
+        if (sm.armedTimer <= 0 && sm.rearmCd <= 0 && d3 < sm.spec.radius) {
+          sm.armedTimer = 0.85;
+          cb.showToast('⚠ ПОДВОДНАЯ МИНА АКТИВИРОВАНА! Отплывите!', 1.5);
+        }
+        if (sm.armedTimer > 0) {
+          sm.armedTimer -= dt;
+          sm.coreMat.emissiveIntensity = 2.0 + Math.sin(elapsed * 40) * 1.1;
+          sm.coreMat.color.set('#fde047');
+          if (sm.armedTimer <= 0) {
+            sm.rearmCd = 6.5;
+            sm.coreMat.color.set('#ef4444');
+            sm.coreMat.emissiveIntensity = 0.4;
+            cb.spawnParticles(new THREE.Vector3(sm.spec.x, sm.spec.y, sm.spec.z), 28, '#f97316', 9.0, 1.25);
+            const blastRadius = sm.spec.radius * 1.45;
+            const blastD = Math.hypot(
+              playerPos.x - sm.spec.x,
+              playerPos.y - sm.spec.y,
+              playerPos.z - sm.spec.z
+            );
+            if (blastD <= blastRadius) {
+              cb.damagePlayer(Math.round(sm.spec.damage * (0.9 + (diff - 1) * 0.12)), 'ranged');
+              cb.stunPlayer?.(0.95);
+            }
+            for (const a of allies) {
+              if (
+                a.recruited &&
+                a.reviveTimer <= 0 &&
+                Math.hypot(a.pos.x - sm.spec.x, a.pos.y - sm.spec.y, a.pos.z - sm.spec.z) <=
+                  blastRadius
+              ) {
+                cb.damageAlly(a.id, Math.round(sm.spec.damage * 0.85));
+              }
+            }
+          }
+        } else {
+          sm.coreMat.emissiveIntensity =
+            sm.rearmCd > 0 ? 0.15 : 0.7 + Math.max(0, Math.sin(elapsed * 4.5 + sm.spec.z)) * 1.1;
+        }
+      }
+
+      // Dynamic Rising Lava (p08_magma_caldera)
+      if (planet.risingLava && risingLavaVisuals) {
+        const lavaSnap = evaluateRisingLava(elapsed, planet.risingLava);
+        risingLavaVisuals.update(lavaSnap.currentY, elapsed, lavaSnap.isDangerous);
+        lastLavaHud = lavaSnap.warningText
+          ? {
+              text: lavaSnap.warningText,
+              isDangerous: lavaSnap.isDangerous,
+              progress: lavaSnap.progress,
+            }
+          : null;
+        if (lavaSnap.phase === 'warning' && lastLavaPhase !== 'warning') {
+          cb.showToast('⚠ ЛАВА ПОДНИМАЕТСЯ! Заберитесь на возвышенность!', 3.8);
+          soundEngine.play('hit');
+        }
+        lastLavaPhase = lavaSnap.phase;
+        if (lavaSnap.isDangerous && playerPos.y < lavaSnap.currentY + 0.55) {
+          lavaBurnAccum += dt;
+          if (lavaBurnAccum >= 0.45) {
+            lavaBurnAccum = 0;
+            const burnDmg = Math.max(
+              6,
+              Math.round(planet.risingLava.dps * 0.45 * (0.9 + (diff - 1) * 0.12))
+            );
+            cb.damagePlayer(burnDmg, 'ranged');
+            cb.spawnParticles(playerPos.clone().add(new THREE.Vector3(0, 0.8, 0)), 10, '#f97316', 5.5, 0.85);
+          }
+        } else {
+          lavaBurnAccum = Math.max(0, lavaBurnAccum - dt);
+        }
+      } else {
+        lastLavaHud = null;
+      }
+
+      // Cooling Valves — Hold [E] for 2.5s under barrage (p08_magma_caldera)
+      activeValveHud = null;
+      for (const v of coolingValves) {
+        if (v.sealed) {
+          v.steamMesh.visible = false;
+          continue;
+        }
+        const nearV =
+          Math.hypot(playerPos.x - v.spec.x, playerPos.z - v.spec.z) < 4.8 &&
+          Math.abs(playerPos.y - v.spec.y) < 3.4;
+        if (nearV && interactHeld) {
+          v.progress = Math.min(1, v.progress + dt / Math.max(0.5, v.spec.holdSec));
+          v.wheelMesh.rotation.z += dt * 4.5;
+          activeValveHud = { label: v.spec.label, progress: v.progress };
+          if (v.progress >= 1) {
+            v.sealed = true;
+            v.steamMesh.visible = false;
+            v.ringMat.color.set('#22d3ee');
+            v.ringMat.emissive.set('#06b6d4');
+            v.ringMat.emissiveIntensity = 1.6;
+            const doneCount = coolingValves.filter((it) => it.sealed).length;
+            cb.spawnParticles(new THREE.Vector3(v.spec.x, v.spec.y + 1.8, v.spec.z), 22, '#22d3ee', 6.8, 1.0);
+            soundEngine.play('dna');
+            if (doneCount >= coolingValves.length && planet.bossTriggerMode === 'after_valves') {
+              awakenAllBosses(
+                '🌋 ВСЕ 4 ВЕНТИЛЯ ПЕРЕКРЫТЫ! Из кратера пробуждается Магмовый Титан!'
+              );
+            } else {
+              cb.showToast(`❄ ${v.spec.label} перекрыт (${doneCount}/${coolingValves.length})!`, 2.8);
+            }
+          }
+        } else {
+          v.progress = Math.max(0, v.progress - dt * 0.35);
+          if (nearV) {
+            activeValveHud = { label: v.spec.label, progress: v.progress };
+          }
+        }
+      }
+
+      // Light Altars crystal float (p10_shadow_catacombs)
+      for (const altar of lightAltars) {
+        altar.crystalMesh.rotation.y = elapsed * (altar.lit ? 2.6 : 1.1);
+        altar.crystalMesh.position.y = 2.65 + Math.sin(elapsed * 3.0 + altar.spec.x) * 0.18;
+      }
+
+      // Aerial Stamina Rings (p11_aether_spires)
+      for (const sr of staminaRings) {
+        sr.cooldown = Math.max(0, sr.cooldown - dt);
+        sr.innerMesh.rotation.z = elapsed * 2.4;
+        sr.mesh.visible = sr.cooldown <= 0.15;
+        if (sr.cooldown <= 0) {
+          const d3 = Math.hypot(
+            playerPos.x - sr.spec.x,
+            playerPos.y + 0.8 - sr.spec.y,
+            playerPos.z - sr.spec.z
+          );
+          if (d3 <= sr.spec.radius + 1.35) {
+            sr.cooldown = 4.5;
+            cb.onRestoreStamina?.(100);
+            cb.spawnParticles(new THREE.Vector3(sr.spec.x, sr.spec.y, sr.spec.z), 18, '#38bdf8', 7.0, 0.95);
+            soundEngine.play('pickup');
+            cb.showToast('✨ Воздушное кольцо! Выносливость крыльев 100%!', 1.8);
+          }
+        }
+      }
+
+      // Hurricane Wind Gusts visual streaks & HUD (p11_aether_spires)
+      if (planet.windGusts && windStreaks) {
+        const w = evaluateWindGust(elapsed, planet.windGusts);
+        const sheltered = isShelteredFromWind(
+          playerPos.x,
+          playerPos.z,
+          w.dirX,
+          w.dirZ,
+          walls
+            .filter((wl) => !wl.destroyed && playerPos.y <= wl.baseY + wl.height + 0.5)
+            .map((wl) => ({ x: wl.x, z: wl.z, halfW: wl.halfW, halfD: wl.halfD }))
+        );
+        windStreaks.update(dt, playerPos, w.dirX, w.dirZ, w.active, w.warning);
+        if (w.active && !lastWindActive) {
+          cb.showToast(
+            `🌪 ПОРЫВ УРАГАНА (${w.directionLabel})! Прячьтесь за колоннами или летите навстречу!`,
+            3.2
+          );
+        }
+        lastWindActive = w.active;
+        lastWindHud =
+          w.active || w.warning
+            ? {
+                active: w.active,
+                warning: w.warning,
+                directionLabel: w.directionLabel,
+                secondsRemaining: w.secondsRemaining,
+                sheltered,
+              }
+            : null;
+      } else {
+        lastWindHud = null;
+      }
+
+      // Colosseum 3-Wave Progression -> Twin Bosses (p12_twin_colosseum)
+      if (planet.colosseumWaves && !bossesAwakened) {
+        const aliveWaveUnits = enemies.filter((e) => e.alive && e.isColosseumWaveUnit).length;
+        if (colosseumWave === 0) {
+          colosseumNextWaveDelay -= dt;
+          if (colosseumNextWaveDelay <= 0) {
+            spawnColosseumWave(1);
+          }
+        } else if (aliveWaveUnits === 0) {
+          if (colosseumWave < COLOSSEUM_TOTAL_WAVES) {
+            colosseumNextWaveDelay -= dt;
+            if (colosseumNextWaveDelay <= 0) {
+              colosseumNextWaveDelay = 2.6;
+              spawnColosseumWave(colosseumWave + 1);
+            }
+          } else if (planet.bossTriggerMode === 'after_waves') {
+            awakenAllBosses(
+              '⚔️ ВСЕ 3 ВОЛНЫ ПОВЕРЖЕНЫ! На арену выходят БЛИЗНЕЦЫ КОЛИЗЕЯ — Молот и Искра!'
+            );
+          }
+        } else {
+          colosseumNextWaveDelay = 2.2;
+        }
       }
 
       // Energy dome subtle shimmer
@@ -2604,12 +3879,57 @@ export function createAdventureWorldLayer(
         }
       }
 
-      // Enemies AI (respecting labyrinth LOS & walls + Elite Alpha & Mini-Boss skills!)
+      // Enemies AI (Healer 3D green beams, Shadow Assassins, Aquatic 3D swimming, Elite Alpha & Mini-Boss skills!)
+      const healBeamUp = new THREE.Vector3(0, 1, 0);
+      const healBeamDir = new THREE.Vector3();
       for (const e of enemies) {
-        if (!e.alive) continue;
+        if (!e.alive) {
+          if (e.healBeamMesh) e.healBeamMesh.visible = false;
+          continue;
+        }
         e.hitFlash = Math.max(0, e.hitFlash - dt);
         e.attackCd = Math.max(0, e.attackCd - dt);
         e.eliteSkillCd = Math.max(0, e.eliteSkillCd - dt);
+        e.shadowBackhopCd = Math.max(0, e.shadowBackhopCd - dt);
+        e.provokedTimer = Math.max(0, e.provokedTimer - dt);
+        e.attackAnimTimer = Math.max(0, e.attackAnimTimer - dt * 2.2);
+
+        // Healer Mob: channels green 3D healing beam into the most wounded allied enemy!
+        if (e.isHealer && e.healBeamMesh) {
+          let patient: EnemyRuntime | null = null;
+          let lowestRatio = 0.96;
+          for (const allyE of enemies) {
+            if (!allyE.alive || allyE === e) continue;
+            const distAlly = Math.hypot(allyE.x - e.x, allyE.z - e.z);
+            if (distAlly > 22) continue;
+            const ratio = allyE.hp / Math.max(1, allyE.maxHp);
+            if (ratio < lowestRatio) {
+              lowestRatio = ratio;
+              patient = allyE;
+            }
+          }
+          if (patient) {
+            patient.hp = Math.min(patient.maxHp, patient.hp + 20 * dt);
+            const sx = e.x;
+            const sy = e.y + 1.55 * e.scale;
+            const sz = e.z;
+            const tx = patient.x;
+            const ty = patient.y + 1.3 * patient.scale;
+            const tz = patient.z;
+            const dxH = tx - sx;
+            const dyH = ty - sy;
+            const dzH = tz - sz;
+            const lenH = Math.hypot(dxH, dyH, dzH) || 0.01;
+            e.healBeamMesh.visible = true;
+            e.healBeamMesh.position.set((sx + tx) * 0.5, (sy + ty) * 0.5, (sz + tz) * 0.5);
+            e.healBeamMesh.scale.set(1, lenH, 1);
+            healBeamDir.set(dxH / lenH, dyH / lenH, dzH / lenH);
+            e.healBeamMesh.quaternion.setFromUnitVectors(healBeamUp, healBeamDir);
+            e.yaw = Math.atan2(dxH, dzH);
+          } else {
+            e.healBeamMesh.visible = false;
+          }
+        }
 
         let targetX = playerPos.x;
         let targetY = playerPos.y;
@@ -2629,31 +3949,78 @@ export function createAdventureWorldLayer(
           }
         }
 
-        const aggroDist = e.isSafariWaveUnit ? 85 : e.isFlying ? 42 : labyrinthLayout ? 26 : 34;
+        const aggroDist =
+          e.isSafariWaveUnit || e.isColosseumWaveUnit
+            ? 85
+            : e.isFlying || e.isAquatic
+              ? 46
+              : labyrinthLayout
+                ? 26
+                : 36;
+        const isProvoked = e.provokedTimer > 0;
         const canSee =
-          bestD < aggroDist &&
-          (!labyrinthLayout || hasLabyrinthLineOfSight(labyrinthLayout, e.x, e.z, targetX, targetZ));
+          isProvoked ||
+          (bestD < aggroDist &&
+            (!labyrinthLayout || hasLabyrinthLineOfSight(labyrinthLayout, e.x, e.z, targetX, targetZ)));
+
+        let currentMoveSpeed = 0;
+        const voidLimit = (planet.voidFloorY ?? -14) + 2.8;
 
         if (canSee) {
           const dx = targetX - e.x;
           const dz = targetZ - e.z;
           const d = Math.hypot(dx, dz) || 0.001;
-          e.yaw = Math.atan2(dx, dz);
-          const desiredDist = e.isRanged ? 11.5 : 2.3 * e.scale;
+          if (!e.isHealer || !e.healBeamMesh?.visible) {
+            e.yaw = Math.atan2(dx, dz);
+          }
+          const desiredDist = e.isHealer ? 15.0 : e.isRanged ? 11.5 : 2.3 * e.scale;
+          const chaseSpeed = e.speed * (isProvoked ? 1.15 : 1.0);
 
           if (d > desiredDist) {
-            const step = Math.min(d - desiredDist + 0.2, e.speed * dt);
+            const step = Math.min(d - desiredDist + 0.2, chaseSpeed * dt);
             const nx = e.x + (dx / d) * step;
             const nz = e.z + (dz / d) * step;
             if (e.isFlying) {
               e.x = nx;
               e.z = nz;
               e.y = Math.max(e.baseY, targetY + 3.2) + Math.sin(elapsed * 3.5 + e.x) * 0.4;
-            } else {
+              currentMoveSpeed = chaseSpeed;
+            } else if (e.isAquatic && typeof planet.waterLevel === 'number') {
               const moved = resolveWallCollision(nx, nz, e.y, 0.85 * e.scale);
               e.x = moved.x;
               e.z = moved.z;
-              e.y = getGroundHeightAt(e.x, e.z, e.y);
+              const minSeabed = (planet.seabedY ?? -14) + 1.1;
+              const maxSwimY = planet.waterLevel - 0.85;
+              const desiredY = Math.max(minSeabed, Math.min(maxSwimY, targetY + 0.3));
+              e.y += (desiredY - e.y) * Math.min(1, dt * 3.6);
+              currentMoveSpeed = chaseSpeed;
+            } else {
+              const moved = resolveWallCollision(nx, nz, e.y, 0.85 * e.scale);
+              const nextGround = getGroundHeightAt(moved.x, moved.z, e.y);
+              if (planet.isSkyWorld && nextGround <= voidLimit) {
+                // Ground enemies on sky islands stop at the cliff edge instead of walking off
+                currentMoveSpeed = 0;
+              } else {
+                e.x = moved.x;
+                e.z = moved.z;
+                e.y = nextGround;
+                currentMoveSpeed = chaseSpeed;
+              }
+            }
+          } else if (e.isHealer && d < 9.5) {
+            // Healers kite away from melee pressure!
+            const moved = resolveWallCollision(
+              e.x - (dx / d) * e.speed * 0.72 * dt,
+              e.z - (dz / d) * e.speed * 0.72 * dt,
+              e.y,
+              0.85 * e.scale
+            );
+            const nextGround = getGroundHeightAt(moved.x, moved.z, e.y);
+            if (!planet.isSkyWorld || nextGround > voidLimit) {
+              e.x = moved.x;
+              e.z = moved.z;
+              e.y = nextGround;
+              currentMoveSpeed = e.speed * 0.72;
             }
           }
 
@@ -2673,18 +4040,82 @@ export function createAdventureWorldLayer(
           }
 
           if (e.attackCd <= 0) {
-            if (e.isRanged && d < 28) {
-              e.attackCd = 2.0;
+            const rangedMaxDist = isProvoked ? 56 : 28;
+            if (e.isRanged && d < rangedMaxDist) {
+              e.attackCd = 1.95;
+              e.attackAnimTimer = 1.0;
               const orig = new THREE.Vector3(e.x, e.y + 1.35 * e.scale, e.z);
               const aim = new THREE.Vector3(targetX, targetY + 0.9, targetZ).sub(orig).normalize();
-              cb.fireEnemyProjectile(orig, aim.multiplyScalar(22), e.damage);
-            } else if (!e.isRanged && d < 3.1 * e.scale && Math.abs(targetY - e.y) < 3.4) {
-              e.attackCd = 1.25;
-              if (targetAllyId) cb.damageAlly(targetAllyId, e.damage);
-              else cb.damagePlayer(e.damage, 'melee');
+              cb.fireEnemyProjectile(orig, aim.multiplyScalar(isProvoked ? 25 : 22), e.damage);
+            } else if (
+              !e.isRanged &&
+              !e.isHealer &&
+              d < 3.2 * e.scale &&
+              Math.abs(targetY - e.y) < 3.4
+            ) {
+              e.attackCd =
+                e.visualKind === 'juggernaut'
+                  ? 1.85
+                  : e.isShadowAssassin
+                    ? 1.55
+                    : 1.25;
+              e.attackAnimTimer = 1.0;
+              if (targetAllyId) {
+                cb.damageAlly(targetAllyId, e.damage);
+              } else {
+                cb.damagePlayer(e.damage, 'melee');
+                if (e.isVenomous) {
+                  cb.onPoisonPlayer?.(4.2, 5.5 + diff * 0.9);
+                  cb.spawnParticles(
+                    new THREE.Vector3(playerPos.x, playerPos.y + 1.0, playerPos.z),
+                    10,
+                    '#84cc16',
+                    4.5,
+                    0.75
+                  );
+                }
+              }
+              // Shadow Assassin strikes and immediately shadow-hops back into the dark!
+              if (e.isShadowAssassin && e.shadowBackhopCd <= 0) {
+                e.shadowBackhopCd = 3.2;
+                const hopX = e.x - (dx / d) * 6.2;
+                const hopZ = e.z - (dz / d) * 6.2;
+                const hopped = resolveWallCollision(hopX, hopZ, e.y, 0.85 * e.scale);
+                const hoppedGround = getGroundHeightAt(hopped.x, hopped.z, e.y);
+                if (!planet.isSkyWorld || hoppedGround > voidLimit) {
+                  cb.spawnParticles(new THREE.Vector3(e.x, e.y + 1.1, e.z), 10, '#a855f7', 5.0, 0.8);
+                  e.x = hopped.x;
+                  e.z = hopped.z;
+                  e.y = hoppedGround;
+                }
+              }
+            } else if (
+              !e.isRanged &&
+              !e.isHealer &&
+              isProvoked &&
+              planet.isSkyWorld &&
+              d > 9 &&
+              d < 52
+            ) {
+              // Provoked melee mobs marooned across a sky-island gap hurl a retaliatory bolt instead of standing idle!
+              e.attackCd = 2.4;
+              e.attackAnimTimer = 1.0;
+              const orig = new THREE.Vector3(e.x, e.y + 1.35 * e.scale, e.z);
+              const aim = new THREE.Vector3(targetX, targetY + 0.9, targetZ).sub(orig).normalize();
+              cb.fireEnemyProjectile(orig, aim.multiplyScalar(23), Math.round(e.damage * 0.78));
             }
           }
         }
+
+        // Void-fall respawn for enemies: if any mob falls into the abyss, respawn cleanly at its spawn point!
+        if (!e.isFlying && planet.isSkyWorld && e.y <= voidLimit + 0.3) {
+          e.x = e.spawnX;
+          e.y = e.spawnY;
+          e.z = e.spawnZ;
+          cb.spawnParticles(new THREE.Vector3(e.x, e.y + 1.2, e.z), 12, '#38bdf8', 5.0, 0.85);
+        }
+
+        e.updateAnim(elapsed, currentMoveSpeed, e.attackAnimTimer);
         e.mesh.position.set(e.x, e.y, e.z);
         e.mesh.rotation.y = e.yaw;
       }
@@ -2720,28 +4151,159 @@ export function createAdventureWorldLayer(
         s.ringMesh.scale.setScalar(s.dazed ? 1.25 + Math.sin(elapsed * 6) * 0.15 : 1.0);
       }
 
-      // 4-Archetype Multi-Phase Super-Boss AI & Pooled Telegraph Visuals
-      if (advBoss && bossRig && advBoss.alive) {
+      // Multi-Boss & Twin-Boss AI + Hardcore Specialties + Unified Pooled Telegraph Visuals
+      const activeTelegraphs: AdventureBossRuntime['telegraphs'] = [];
+      const activeShockwaves: AdventureBossRuntime['shockwaves'] = [];
+      const activePuddles: AdventureBossRuntime['acidPuddles'] = [];
+
+      for (const mb of managedBosses) {
+        if (!mb.awakened || !mb.runtime.alive) {
+          mb.rig.root.visible = false;
+          mb.shieldDome.visible = false;
+          continue;
+        }
+
+        // Shadow Lord: vanishes into shadows (min 7.5s teleport CD), reappears behind hero with 0.9s visible telegraph -> 1 strike -> 1.2s recovery pause!
+        if (mb.spec.specialty === 'shadow_lord') {
+          if (mb.vanishTimer > 0) {
+            mb.vanishTimer -= dt;
+            mb.rig.root.visible = false;
+            mb.shieldDome.visible = false;
+            if (mb.vanishTimer <= 0) {
+              const behindX = playerPos.x - Math.sin(_playerYaw) * 5.4;
+              const behindZ = playerPos.z - Math.cos(_playerYaw) * 5.4;
+              const pos = resolveWallCollision(behindX, behindZ, playerPos.y, 1.8);
+              mb.runtime.x = pos.x;
+              mb.runtime.z = pos.z;
+              mb.runtime.y = getGroundHeightAt(pos.x, pos.z, playerPos.y);
+              mb.runtime.yaw = Math.atan2(playerPos.x - pos.x, playerPos.z - pos.z);
+              mb.rig.root.visible = true;
+              mb.rig.root.position.set(mb.runtime.x, mb.runtime.y, mb.runtime.z);
+              mb.rig.root.rotation.y = mb.runtime.yaw;
+              // Bright glowing eye flash + shadow burst telegraph
+              cb.spawnParticles(new THREE.Vector3(pos.x, mb.runtime.y + 2.4, pos.z), 26, '#f43f5e', 7.2, 1.15);
+              cb.spawnParticles(new THREE.Vector3(pos.x, mb.runtime.y + 2.1, pos.z), 18, '#c084fc', 6.4, 1.0);
+              spawnEliteTelegraph(
+                playerPos.x,
+                getGroundHeightAt(playerPos.x, playerPos.z, playerPos.y),
+                playerPos.z,
+                5.6,
+                'splash',
+                Math.round(30 * (0.9 + (diff - 1) * 0.14)),
+                0,
+                BOSS_SHADOW_TELEGRAPH_SEC
+              );
+              // Pause during 0.9s telegraph + mandatory 1.2s recovery pause after 1 strike!
+              mb.runtime.attackRecoveryTimer =
+                BOSS_SHADOW_TELEGRAPH_SEC + BOSS_POST_STRIKE_RECOVERY_SEC;
+              mb.runtime.meleeCd = Math.max(
+                mb.runtime.meleeCd,
+                BOSS_SHADOW_TELEGRAPH_SEC + BOSS_POST_STRIKE_RECOVERY_SEC + 0.3
+              );
+              mb.runtime.castHint = '👁 Засада за спиной! Удар через 0.9с — уклоняйтесь!';
+              mb.runtime.castHintTimer = 2.1;
+              cb.showToast('👁 Владыка Теней появился за спиной! Удар через 0.9с!', 2.2);
+            }
+            continue;
+          } else {
+            mb.vanishCd -= dt;
+            if (mb.vanishCd <= 0 && mb.runtime.attackRecoveryTimer <= 0) {
+              mb.vanishCd = Math.max(BOSS_TELEPORT_COOLDOWN_SEC, 8.0);
+              mb.vanishTimer = 2.0;
+              cb.spawnParticles(
+                new THREE.Vector3(mb.runtime.x, mb.runtime.y + 2.2, mb.runtime.z),
+                22,
+                '#7e22ce',
+                6.8,
+                1.1
+              );
+              cb.showToast('🌑 Владыка Теней растворился во мраке (2с)... Берегите спину!', 2.2);
+              continue;
+            }
+          }
+        }
+
+        // Sea Leviathan: underwater whirlpool vortex pull + sonic stun screech!
+        if (mb.spec.specialty === 'leviathan') {
+          mb.whirlpoolCd -= dt;
+          if (mb.whirlpoolActiveTimer > 0) {
+            mb.whirlpoolActiveTimer -= dt;
+            const dxPull = mb.runtime.x - playerPos.x;
+            const dzPull = mb.runtime.z - playerPos.z;
+            const dPull = Math.hypot(dxPull, dzPull) || 1;
+            if (dPull > 3.2 && dPull < 34) {
+              cb.onPullPlayer?.((dxPull / dPull) * 6.8 * dt, (dzPull / dPull) * 6.8 * dt);
+            }
+          } else if (mb.whirlpoolCd <= 0) {
+            mb.whirlpoolCd = 12.5;
+            mb.whirlpoolActiveTimer = 3.2;
+            cb.showToast('🌀 Левиафан создаёт водоворот и оглушающий крик!', 2.8);
+            spawnEliteTelegraph(
+              mb.runtime.x,
+              mb.runtime.y,
+              mb.runtime.z,
+              8.5,
+              'stun',
+              Math.round(24 * diffMult),
+              1.4
+            );
+          }
+        }
+
+        // Winged Archon: aerial hover + lightning fan volley!
+        if (mb.spec.specialty === 'winged_archon') {
+          mb.archonDiveCd -= dt;
+          if (mb.archonDiveCd <= 0) {
+            mb.archonDiveCd = 7.2;
+            const orig = new THREE.Vector3(mb.runtime.x, mb.runtime.y + 3.2, mb.runtime.z);
+            const baseYaw = Math.atan2(playerPos.x - mb.runtime.x, playerPos.z - mb.runtime.z);
+            for (let k = -2; k <= 2; k++) {
+              const ang = baseYaw + k * 0.2;
+              const vel = new THREE.Vector3(Math.sin(ang), -0.14, Math.cos(ang))
+                .normalize()
+                .multiplyScalar(25);
+              cb.fireEnemyProjectile(orig, vel, Math.round(18 * diffMult));
+            }
+            cb.showToast('⚡ Крылатый Архонт выпускает веер молний!', 2.1);
+          }
+        }
+
+        const dmgMult = mb.enrage.damageMult;
         const events = stepAdventureBoss(
-          advBoss,
+          mb.runtime,
           dt,
           { id: '__player__', x: playerPos.x, y: playerPos.y, z: playerPos.z, isPlayer: true },
           diff,
           effectiveArenaRadius,
           getGroundHeightAt,
-          rng
+          rng,
+          {
+            playerSprintSpeed,
+            enrageSpeedMult: mb.enrage.attackSpeedMult,
+          }
         );
+
+        // Keep aquatic Leviathan inside deep ocean & Winged Archon hovering in sky
+        if (mb.spec.specialty === 'leviathan' && typeof planet.waterLevel === 'number') {
+          const minY = (planet.seabedY ?? -14) + 1.8;
+          const maxY = planet.waterLevel - 2.2;
+          const targetSwimY = Math.max(minY, Math.min(maxY, playerPos.y));
+          mb.runtime.y += (targetSwimY - mb.runtime.y) * Math.min(1, dt * 3.2);
+        } else if (mb.spec.specialty === 'winged_archon') {
+          mb.runtime.y = Math.max(12.0, playerPos.y + 4.5) + Math.sin(elapsed * 2.8) * 0.9;
+        }
 
         if (events.toastMessage) {
           cb.showToast(events.toastMessage, 3.2);
         }
 
         for (const mh of events.meleeHits) {
-          cb.damagePlayer(mh.damage, 'melee');
+          cb.damagePlayer(Math.round(mh.damage * dmgMult), 'melee');
           if (mh.stunSec > 0) cb.stunPlayer?.(mh.stunSec);
         }
 
         for (const imp of events.areaImpacts) {
+          const impDmg = Math.round(imp.damage * dmgMult);
           cb.spawnParticles(
             new THREE.Vector3(imp.x, imp.y + 0.9, imp.z),
             20,
@@ -2751,9 +4313,9 @@ export function createAdventureWorldLayer(
           );
           if (
             Math.hypot(playerPos.x - imp.x, playerPos.z - imp.z) <= imp.radius + 0.45 &&
-            playerPos.y < imp.y + 3.4
+            Math.abs(playerPos.y - imp.y) < 4.0
           ) {
-            cb.damagePlayer(imp.damage, 'ranged');
+            cb.damagePlayer(impDmg, 'ranged');
             if (imp.stunSec > 0) cb.stunPlayer?.(imp.stunSec);
           }
           for (const a of allies) {
@@ -2762,7 +4324,7 @@ export function createAdventureWorldLayer(
               a.reviveTimer <= 0 &&
               Math.hypot(a.pos.x - imp.x, a.pos.z - imp.z) <= imp.radius + 0.4
             ) {
-              cb.damageAlly(a.id, imp.damage);
+              cb.damageAlly(a.id, impDmg);
               if (imp.stunSec > 0) cb.stunAlly?.(a.id, imp.stunSec);
             }
           }
@@ -2771,32 +4333,34 @@ export function createAdventureWorldLayer(
         for (const pr of events.projectiles) {
           const orig = new THREE.Vector3(pr.originX, pr.originY, pr.originZ);
           const vel = new THREE.Vector3(pr.dirX, pr.dirY, pr.dirZ).normalize().multiplyScalar(pr.speed);
-          cb.fireEnemyProjectile(orig, vel, pr.damage);
+          cb.fireEnemyProjectile(orig, vel, Math.round(pr.damage * dmgMult));
         }
 
         for (const sm of events.summons) {
           for (let i = 0; i < sm.count; i++) {
             const a = (i / sm.count) * Math.PI * 2 + rng() * 0.5;
-            const sx = advBoss.x + Math.cos(a) * 9.5;
-            const sz = advBoss.z + Math.sin(a) * 9.5;
+            const sx = mb.runtime.x + Math.cos(a) * 9.5;
+            const sz = mb.runtime.z + Math.sin(a) * 9.5;
             spawnEnemyRuntime({
               id: `boss_sum_${Date.now()}_${i}_${Math.floor(rng() * 999)}`,
               name: sm.label,
               x: sx,
-              y: getGroundHeightAt(sx, sz, 0),
+              y: getGroundHeightAt(sx, sz, mb.runtime.y),
               z: sz,
               hp: Math.round((sm.ranged ? 160 : 230) * diffMult),
               damage: Math.round(19 * diffMult),
               speed: sm.ranged ? 5.2 : 6.4,
               scale: 1.22,
               isRanged: sm.ranged,
+              isAquatic: mb.spec.specialty === 'leviathan',
               hasShield: !sm.ranged,
             });
           }
         }
 
-        // Check expanding shockwave rings (fair jump/wing dodge when playerPos.y > ring.y + 1.35!)
-        for (const sw of advBoss.shockwaves) {
+        // Check expanding shockwave rings (fair jump/wing dodge when playerPos.y > ring.y + 1.45!)
+        for (const sw of mb.runtime.shockwaves) {
+          const swDmg = Math.round(sw.damage * dmgMult);
           const dP = Math.hypot(playerPos.x - sw.x, playerPos.z - sw.z);
           if (
             !sw.hitTargetIds.has('__player__') &&
@@ -2804,7 +4368,7 @@ export function createAdventureWorldLayer(
             playerPos.y < sw.y + 1.45
           ) {
             sw.hitTargetIds.add('__player__');
-            cb.damagePlayer(sw.damage, 'ranged');
+            cb.damagePlayer(swDmg, 'ranged');
             if (sw.stunSec > 0) cb.stunPlayer?.(sw.stunSec);
           }
           for (const a of allies) {
@@ -2816,90 +4380,91 @@ export function createAdventureWorldLayer(
               a.pos.y < sw.y + 1.45
             ) {
               sw.hitTargetIds.add(a.id);
-              cb.damageAlly(a.id, sw.damage);
+              cb.damageAlly(a.id, swDmg);
               if (sw.stunSec > 0) cb.stunAlly?.(a.id, sw.stunSec);
             }
           }
         }
 
         // Acid puddles tick damage on grounded targets
-        for (const pd of advBoss.acidPuddles) {
+        for (const pd of mb.runtime.acidPuddles) {
           if (
             Math.hypot(playerPos.x - pd.x, playerPos.z - pd.z) <= pd.radius &&
             playerPos.y < pd.y + 0.9 &&
             Math.floor((elapsed + dt) * 2) !== Math.floor(elapsed * 2)
           ) {
-            cb.damagePlayer(Math.max(4, Math.round(pd.damagePerSec * 0.5)), 'ranged');
+            cb.damagePlayer(Math.max(4, Math.round(pd.damagePerSec * 0.5 * dmgMult)), 'ranged');
           }
         }
 
         // Sync boss 3D transform & shield dome
-        bossRig.root.position.set(advBoss.x, advBoss.y, advBoss.z);
-        bossRig.root.rotation.y = advBoss.yaw;
-        bossRig.root.scale.setScalar(1 + (advBoss.hitFlash > 0 ? 0.04 : 0));
-        if (bossShieldDome) {
-          bossShieldDome.visible = advBoss.meleeShieldActive;
-          if (advBoss.meleeShieldActive) {
-            bossShieldDome.position.set(advBoss.x, advBoss.y + advBoss.scale * 1.05, advBoss.z);
-            bossShieldDome.rotation.y += dt * 1.1;
-          }
+        mb.rig.root.visible = true;
+        mb.rig.root.position.set(mb.runtime.x, mb.runtime.y, mb.runtime.z);
+        mb.rig.root.rotation.y = mb.runtime.yaw;
+        mb.rig.root.scale.setScalar(
+          mb.baseScale * mb.enrage.scaleMult * (1 + (mb.runtime.hitFlash > 0 ? 0.04 : 0))
+        );
+        mb.shieldDome.visible = mb.runtime.meleeShieldActive;
+        if (mb.runtime.meleeShieldActive) {
+          mb.shieldDome.position.set(
+            mb.runtime.x,
+            mb.runtime.y + mb.runtime.scale * 1.05,
+            mb.runtime.z
+          );
+          mb.shieldDome.rotation.y += dt * 1.1;
         }
 
-        // Sync pooled telegraph visuals (zero allocation!)
-        for (let i = 0; i < telegraphPool.length; i++) {
-          const slot = telegraphPool[i];
-          const t = advBoss.telegraphs[i];
-          if (!t) {
-            slot.disc.visible = false;
-            slot.ring.visible = false;
-            continue;
-          }
-          const prog = Math.min(1, t.elapsed / Math.max(0.05, t.duration));
-          const isStun = t.kind === 'stun';
-          slot.disc.material = isStun ? stunTelegraphMat : splashTelegraphMat;
-          slot.ring.material = isStun ? stunOutlineMat : splashOutlineMat;
-          slot.disc.visible = true;
-          slot.ring.visible = true;
-          slot.disc.position.set(t.x, t.y + 0.14, t.z);
-          slot.ring.position.set(t.x, t.y + 0.16, t.z);
-          slot.disc.scale.setScalar(Math.max(0.25, t.radius * prog));
-          slot.ring.scale.setScalar(t.radius);
-        }
+        activeTelegraphs.push(...mb.runtime.telegraphs);
+        activeShockwaves.push(...mb.runtime.shockwaves);
+        activePuddles.push(...mb.runtime.acidPuddles);
+      }
 
-        // Sync pooled expanding shockwave rings
-        for (let i = 0; i < shockwavePool.length; i++) {
-          const mesh = shockwavePool[i];
-          const sw = advBoss.shockwaves[i];
-          if (!sw) {
-            mesh.visible = false;
-            continue;
-          }
-          mesh.visible = true;
-          mesh.material = sw.stunSec > 0 ? stunOutlineMat : splashOutlineMat;
-          mesh.position.set(sw.x, sw.y + 0.22, sw.z);
-          mesh.scale.setScalar(Math.max(1.0, sw.currentRadius));
+      // Sync unified pooled telegraph visuals (zero allocation!)
+      for (let i = 0; i < telegraphPool.length; i++) {
+        const slot = telegraphPool[i];
+        const t = activeTelegraphs[i];
+        if (!t) {
+          slot.disc.visible = false;
+          slot.ring.visible = false;
+          continue;
         }
+        const prog = Math.min(1, t.elapsed / Math.max(0.05, t.duration));
+        const isStun = t.kind === 'stun';
+        slot.disc.material = isStun ? stunTelegraphMat : splashTelegraphMat;
+        slot.ring.material = isStun ? stunOutlineMat : splashOutlineMat;
+        slot.disc.visible = true;
+        slot.ring.visible = true;
+        slot.disc.position.set(t.x, t.y + 0.14, t.z);
+        slot.ring.position.set(t.x, t.y + 0.16, t.z);
+        slot.disc.scale.setScalar(Math.max(0.25, t.radius * prog));
+        slot.ring.scale.setScalar(t.radius);
+      }
 
-        // Sync pooled acid puddles
-        for (let i = 0; i < puddlePool.length; i++) {
-          const mesh = puddlePool[i];
-          const pd = advBoss.acidPuddles[i];
-          if (!pd) {
-            mesh.visible = false;
-            continue;
-          }
-          mesh.visible = true;
-          mesh.position.set(pd.x, pd.y + 0.11, pd.z);
-          mesh.scale.setScalar(pd.radius * Math.min(1, pd.remainingSec * 1.2));
+      // Sync pooled expanding shockwave rings
+      for (let i = 0; i < shockwavePool.length; i++) {
+        const mesh = shockwavePool[i];
+        const sw = activeShockwaves[i];
+        if (!sw) {
+          mesh.visible = false;
+          continue;
         }
-      } else {
-        // Hide pools once boss dies
-        for (const s of telegraphPool) {
-          s.disc.visible = false;
-          s.ring.visible = false;
+        mesh.visible = true;
+        mesh.material = sw.stunSec > 0 ? stunOutlineMat : splashOutlineMat;
+        mesh.position.set(sw.x, sw.y + 0.22, sw.z);
+        mesh.scale.setScalar(Math.max(1.0, sw.currentRadius));
+      }
+
+      // Sync pooled acid puddles
+      for (let i = 0; i < puddlePool.length; i++) {
+        const mesh = puddlePool[i];
+        const pd = activePuddles[i];
+        if (!pd) {
+          mesh.visible = false;
+          continue;
         }
-        for (const m of shockwavePool) m.visible = false;
-        for (const p of puddlePool) p.visible = false;
+        mesh.visible = true;
+        mesh.position.set(pd.x, pd.y + 0.11, pd.z);
+        mesh.scale.setScalar(pd.radius * Math.min(1, pd.remainingSec * 1.2));
       }
     },
 
@@ -2932,9 +4497,44 @@ export function createAdventureWorldLayer(
             ? 'Откройте хранилище реликвии [E]'
             : `Энергоплиты: ${donePlates}/${plates.length}`;
       } else if (planet.questType === 'super_boss') {
-        objProg = objectiveCompleted ? 1 : 0;
-        objTarget = 1;
-        objLabel = objectiveCompleted ? 'Супер-Босс повержен · К кораблю [E]' : planet.shortGoal;
+        if (objectiveCompleted) {
+          objProg = 1;
+          objTarget = 1;
+          objLabel = planet.twinBoss
+            ? 'Близнецы Колизея повержены · К кораблю [E]'
+            : 'Супер-Босс повержен · К кораблю [E]';
+        } else if (planet.bossTriggerMode === 'after_keys' && !bossesAwakened) {
+          const doneKeys = keyStates.filter((k) => k.activated).length;
+          objProg = doneKeys;
+          objTarget = keyStates.length;
+          objLabel = `Подводные жемчужные ключи: ${doneKeys}/${keyStates.length}`;
+        } else if (planet.bossTriggerMode === 'after_valves' && !bossesAwakened) {
+          const doneValves = coolingValves.filter((v) => v.sealed).length;
+          objProg = doneValves;
+          objTarget = coolingValves.length;
+          objLabel = `Вентили охлаждения (удерж. [E]): ${doneValves}/${coolingValves.length}`;
+        } else if (planet.bossTriggerMode === 'after_altars' && !bossesAwakened) {
+          const litCount = lightAltars.filter((a) => a.lit).length;
+          objProg = litCount;
+          objTarget = lightAltars.length;
+          objLabel = `Алтари Света [E]: ${litCount}/${lightAltars.length}`;
+        } else if (planet.bossTriggerMode === 'after_turrets' && !bossesAwakened) {
+          const downT = turrets.filter((t) => t.destroyed).length;
+          objProg = downT;
+          objTarget = turrets.length;
+          objLabel = `Турели шпилей: ${downT}/${turrets.length}`;
+        } else if (planet.bossTriggerMode === 'after_waves' && !bossesAwakened) {
+          objProg = Math.max(0, colosseumWave - 1);
+          objTarget = COLOSSEUM_TOTAL_WAVES;
+          objLabel = `Колизей · Волна ${Math.max(1, colosseumWave)}/${COLOSSEUM_TOTAL_WAVES}`;
+        } else {
+          const deadBosses = managedBosses.filter((mb) => !mb.runtime.alive).length;
+          objProg = deadBosses;
+          objTarget = Math.max(1, managedBosses.length);
+          objLabel = planet.twinBoss
+            ? `Близнецы Колизея: ${deadBosses}/${managedBosses.length} повержено`
+            : planet.shortGoal;
+        }
       } else if (planet.questType === 'base_assault') {
         const destroyedG = shieldGenerators.filter((g) => g.destroyed).length;
         const destroyedT = turrets.filter((t) => t.destroyed).length;
@@ -2944,7 +4544,7 @@ export function createAdventureWorldLayer(
         objLabel = planetConquered
           ? 'Цитадель захвачена · К кораблю [E]'
           : shieldGenerators.length > 0
-            ? `Генераторы: ${destroyedG}/${shieldGenerators.length} · Турели: ${destroyedT}/${turrets.length} · Командир: ${cmdDead}/1`
+            ? `Генераторы: ${destroyedG}/${shieldGenerators.length} · Турели: ${destroyedT}/${turrets.length} · Адмирал: ${cmdDead}/1`
             : `Турели: ${destroyedT}/${turrets.length} · Командир: ${cmdDead}/1`;
       } else if (planet.questType === 'safari_capture') {
         objProg = capturedCreatures.length;
@@ -2960,14 +4560,30 @@ export function createAdventureWorldLayer(
           ? 'E — Вернуться на орбиту (Победа!)'
           : 'E — Вернуться на орбиту / Эвакуация';
       } else if (
+        lightAltars.some(
+          (a) =>
+            !a.lit &&
+            Math.hypot(playerPos.x - a.spec.x, playerPos.z - a.spec.z) < 5.0 &&
+            Math.abs(playerPos.y - a.spec.y) < 3.6
+        )
+      ) {
+        ctxHint = 'E — Зажечь Алтарь Света';
+      } else if (activeValveHud) {
+        ctxHint = `Удерживайте [E] — Перекрыть ${activeValveHud.label} (${Math.round(
+          activeValveHud.progress * 100
+        )}%)`;
+      } else if (
         keyStates.some(
           (k) =>
             !k.activated &&
-            Math.hypot(playerPos.x - k.x, playerPos.z - k.z) < 4.8 &&
-            Math.abs(playerPos.y - k.y) < 3.6
+            Math.hypot(playerPos.x - k.x, playerPos.z - k.z) < 5.2 &&
+            Math.abs(playerPos.y - k.y) < 4.2
         )
       ) {
-        ctxHint = 'E — Активировать энергоключ';
+        ctxHint =
+          typeof planet.waterLevel === 'number'
+            ? 'E — Активировать подводный жемчужный ключ'
+            : 'E — Активировать энергоключ';
       } else if (
         effectiveRelicPos &&
         relicUnlocked &&
@@ -2983,27 +4599,37 @@ export function createAdventureWorldLayer(
         if (nearSafari) ctxHint = `E — Поймать: ${nearSafari.speciesName}`;
       }
 
-      // Boss HUD: either Super-Boss OR alive Vault Mini-Boss / Base Commander when nearby!
-      let bossHud: AdventureHudSnapshot['bossHud'] = null;
-      if (advBoss && advBoss.alive) {
-        bossHud = {
-          name: advBoss.name,
-          title: advBoss.roleBadgeRu,
-          archetype: advBoss.archetype,
-          roleBadgeRu: advBoss.roleBadgeRu,
-          hp: Math.round(advBoss.hp),
-          maxHp: Math.round(advBoss.maxHp),
-          phase: advBoss.phase,
-          maxPhases: advBoss.maxPhases,
-          meleeShieldActive: advBoss.meleeShieldActive,
-          warning: advBoss.castHint,
-        };
-      } else {
+      // Boss HUD: supports simultaneous Twin Bosses OR single Super-Boss OR Vault Mini-Boss / Base Commander!
+      const bossHudList: AdventureBossHudEntry[] = [];
+      for (const mb of managedBosses) {
+        if (mb.awakened && mb.runtime.alive) {
+          bossHudList.push({
+            name: mb.runtime.name,
+            title: mb.enrage.enraged ? '🔥 БРАТСКАЯ ЯРОСТЬ (+35%)' : mb.spec.title || mb.runtime.roleBadgeRu,
+            archetype: mb.runtime.archetype,
+            roleBadgeRu: mb.runtime.roleBadgeRu,
+            hp: Math.round(mb.runtime.hp),
+            maxHp: Math.round(mb.runtime.maxHp),
+            phase: mb.runtime.phase,
+            maxPhases: mb.runtime.maxPhases,
+            meleeShieldActive: mb.runtime.meleeShieldActive,
+            warning: mb.vanishTimer > 0
+              ? '🌑 Исчез во мраке — берегите спину!'
+              : mb.whirlpoolActiveTimer > 0
+                ? '🌀 Водоворот затягивает!'
+                : mb.runtime.castHint,
+            enraged: mb.enrage.enraged,
+          });
+        }
+      }
+
+      let bossHud: AdventureHudSnapshot['bossHud'] = bossHudList[0] ?? null;
+      if (!bossHud) {
         const activeMiniBoss = enemies.find(
           (e) =>
             e.alive &&
             (e.isVaultMiniBoss || e.isCommander) &&
-            Math.hypot(playerPos.x - e.x, playerPos.z - e.z) < 44
+            Math.hypot(playerPos.x - e.x, playerPos.z - e.z) < 48
         );
         if (activeMiniBoss) {
           const ratio = activeMiniBoss.hp / Math.max(1, activeMiniBoss.maxHp);
@@ -3035,6 +4661,15 @@ export function createAdventureWorldLayer(
             elitesKilled: safariWaveState.elitesKilled,
           }
         : null;
+
+      const colosseumWaveHud =
+        planet.colosseumWaves && !bossesAwakened && colosseumWave > 0
+          ? {
+              wave: colosseumWave,
+              totalWaves: COLOSSEUM_TOTAL_WAVES,
+              aliveCount: enemies.filter((e) => e.alive && e.isColosseumWaveUnit).length,
+            }
+          : null;
 
       const labyrinthMinimap =
         labyrinthLayout && labyrinthExplored
@@ -3069,7 +4704,13 @@ export function createAdventureWorldLayer(
         relics: [...relics],
         capturedCreatures: [...capturedCreatures],
         bossHud,
+        bossHudList: bossHudList.length > 0 ? bossHudList : undefined,
         safariWaveHud,
+        colosseumWaveHud,
+        lavaWarning: lastLavaHud,
+        windHud: lastWindHud,
+        valveHoldHud: activeValveHud,
+        litAltarsCount: lightAltars.length > 0 ? lightAltars.filter((a) => a.lit).length : undefined,
         labyrinthMinimap,
       };
     },
@@ -3089,9 +4730,10 @@ export function createAdventureWorldLayer(
         capturedCreatures,
         planetConquered,
         survivingSquad,
-        bonusDnaLoot: waveBonus.bonusDna,
-        bonusCreditsLoot: waveBonus.bonusCredits,
+        bonusDnaLoot: waveBonus.bonusDna + randomMiniBossKills * 45,
+        bonusCreditsLoot: waveBonus.bonusCredits + randomMiniBossKills * 140,
         bossDefeated: bossDefeatedFlag,
+        rewardMultiplier: planet.rewardMultiplier ?? 1,
       });
     },
 
@@ -3106,7 +4748,15 @@ export function createAdventureWorldLayer(
       for (const t of turrets) t.rig.dispose();
       for (const e of enemies) e.dispose();
       for (const s of safariList) s.dispose();
-      bossRig?.dispose();
+      for (const mb of managedBosses) mb.rig.dispose();
+      oceanVisuals?.dispose();
+      bubbleGeyserPack?.dispose();
+      seaMinePack?.dispose();
+      risingLavaVisuals?.dispose();
+      coolingValvePack?.dispose();
+      lightAltarPack?.dispose();
+      staminaRingPack?.dispose();
+      windStreaks?.dispose();
       for (const g of extraGeos) g.dispose();
       for (const m of extraMats) m.dispose();
       for (const tx of extraTexs) tx.dispose();

@@ -60,9 +60,9 @@ export const PLANET_LAVA_LABYRINTH: AdventurePlanetDefinition = {
     { id: 'lab_in_w', x: -11.5, z: -6, width: 1.9, depth: 15, height: 4.8 },
     { id: 'lab_in_n', x: -5.2, z: -17.5, width: 11, depth: 1.9, height: 4.8 },
     { id: 'lab_in_e', x: 11.5, z: -1.2, width: 1.9, depth: 11, height: 4.8 },
-    // Tactical baffles creating wide >= 6m corridors
-    { id: 'lab_baf_1', x: 16.5, z: -2, width: 9, depth: 1.8, height: 4.6 },
-    { id: 'lab_baf_2', x: -16.5, z: -11, width: 9, depth: 1.8, height: 4.6 },
+    // Tactical baffles creating wide >= 6m corridors without overlapping inner walls
+    { id: 'lab_baf_1', x: 17.0, z: -2, width: 7.4, depth: 1.8, height: 4.6 },
+    { id: 'lab_baf_2', x: -17.0, z: -11, width: 7.4, depth: 1.8, height: 4.6 },
     { id: 'lab_baf_3', x: 3, z: -22.5, width: 1.8, depth: 8, height: 4.6 },
   ],
   keys: [
@@ -80,11 +80,11 @@ export const PLANET_LAVA_LABYRINTH: AdventurePlanetDefinition = {
   puzzlePlates: [],
   turrets: [],
   enemies: [
-    { id: 'lava_g1', name: 'Обсидиановый Страж', x: -15, z: 6, scale: 1.24, hp: 165, damage: 19 },
-    { id: 'lava_g2', name: 'Огненный Плеватель', x: 15, z: 4, isRanged: true, scale: 1.08, hp: 120, damage: 15 },
-    { id: 'lava_g3', name: 'Страж Кальдеры', x: 15, z: -18, scale: 1.25, hp: 170, damage: 20 },
-    { id: 'lava_g4', name: 'Магмовый Стрелок', x: -15, z: -18, isRanged: true, scale: 1.1, hp: 125, damage: 16 },
-    { id: 'lava_g5', name: 'Хранитель Хранилища', x: 5, z: -9, scale: 1.38, hp: 220, damage: 22 },
+    { id: 'lava_g1', name: 'Обсидиановый Мечник', visualKind: 'humanoid_swordsman', x: -15, z: 6, scale: 1.24, hp: 165, damage: 19 },
+    { id: 'lava_g2', name: 'Огненный Плеватель', visualKind: 'spitter', x: 15, z: 4, isRanged: true, scale: 1.08, hp: 120, damage: 15 },
+    { id: 'lava_g3', name: 'Лавовый Аспид', visualKind: 'serpent', isVenomous: true, x: 15, z: -18, scale: 1.25, hp: 170, damage: 20 },
+    { id: 'lava_g4', name: 'Магмовый Стрелок', visualKind: 'spitter', x: -15, z: -18, isRanged: true, scale: 1.1, hp: 125, damage: 16 },
+    { id: 'lava_g5', name: 'Громила Хранилища', visualKind: 'juggernaut', speed: 3.1, x: 5, z: -9, scale: 1.78, hp: 320, damage: 34 },
   ],
   safariTargets: [],
   boss: null,

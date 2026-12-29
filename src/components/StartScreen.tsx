@@ -14,6 +14,11 @@ import {
 } from 'lucide-react';
 import { ADVENTURE_PLANET_IDS, loadAdventurePlanet } from '../adventures/planetRegistry';
 import { AdventurePlanetDefinition, AdventurePlanetId } from '../adventures/planetTypes';
+import {
+  QuestPolygonProgress,
+  RATION_MAX_LEVEL,
+  getNextRationUpgradeCost,
+} from '../adventures/questProgression';
 import { ADVENTURE_BIOME_CONFIGS, ADVENTURE_QUEST_META } from '../core/adventureMode';
 import { CreatureSaveData } from '../core/dnaContract';
 import {
@@ -37,9 +42,11 @@ import {
 interface StartScreenProps {
   heroSave: CreatureSaveData;
   difficulty: number;
+  questProgress: QuestPolygonProgress;
   onChangeDifficulty: (next: number) => void;
   onLaunchPlanet: (planet: AdventurePlanetDefinition) => void;
   onOpenBuilder: () => void;
+  onUpgradeRation: () => void;
 }
 
 const PRESET_ORDER: Array<keyof typeof GRAPHICS_PRESETS> = ['potato', 'low', 'medium', 'high'];
@@ -47,11 +54,14 @@ const PRESET_ORDER: Array<keyof typeof GRAPHICS_PRESETS> = ['potato', 'low', 'me
 export const StartScreen: React.FC<StartScreenProps> = ({
   heroSave,
   difficulty,
+  questProgress,
   onChangeDifficulty,
   onLaunchPlanet,
   onOpenBuilder,
+  onUpgradeRation,
 }) => {
   const [planets, setPlanets] = useState<AdventurePlanetDefinition[]>([]);
+  const [planetFilter, setPlanetFilter] = useState<'all' | 'base' | 'hardcore'>('all');
   const [loadingPlanets, setLoadingPlanets] = useState(true);
   const [launchingId, setLaunchingId] = useState<AdventurePlanetId | null>(null);
   const [graphics, setGraphics] = useState<GraphicsSettings>(() => readGraphicsSettings());
@@ -261,7 +271,7 @@ export const StartScreen: React.FC<StartScreenProps> = ({
                   Полигон Планет-Квестов
                 </h1>
                 <span className="text-[11px] font-mono uppercase tracking-wider px-2 py-0.5 rounded bg-teal-950/90 border border-teal-400/30 text-teal-200">
-                  6 авторских планет
+                  {ADVENTURE_PLANET_IDS.length} авторских планет
                 </span>
               </div>
               <p className="text-xs text-teal-100/75 truncate">
@@ -346,6 +356,32 @@ export const StartScreen: React.FC<StartScreenProps> = ({
             </div>
           </div>
 
+          <div className="flex items-center gap-2 flex-wrap">
+            {(
+              [
+                { id: 'all', label: `Все планеты (${planets.length || ADVENTURE_PLANET_IDS.length})` },
+                { id: 'base', label: 'Базовые (p01–p06)' },
+                { id: 'hardcore', label: 'Хардкор ★★★★–★★★★★ (p07–p12)' },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                data-testid={`planet-filter-${tab.id}`}
+                onClick={() => setPlanetFilter(tab.id)}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-colors cursor-pointer ${
+                  planetFilter === tab.id
+                    ? tab.id === 'hardcore'
+                      ? 'bg-rose-500/25 border-rose-400/75 text-rose-100'
+                      : 'bg-amber-400 border-amber-300 text-slate-950'
+                    : 'bg-[#091c20] border-teal-200/15 text-teal-100/80 hover:border-teal-300/40'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+
           {loadingPlanets ? (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
               {ADVENTURE_PLANET_IDS.map((id) => (
@@ -357,67 +393,115 @@ export const StartScreen: React.FC<StartScreenProps> = ({
             </div>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-              {planets.map((planet) => {
-                const biomeCfg = ADVENTURE_BIOME_CONFIGS[planet.biome];
-                const questMeta = ADVENTURE_QUEST_META[planet.questType];
-                const isLaunching = launchingId === planet.id;
-                return (
-                  <article
-                    key={planet.id}
-                    data-testid={`planet-card-${planet.id}`}
-                    className="group relative rounded-2xl border border-teal-200/15 bg-[#0a1e23]/92 hover:border-amber-400/45 transition-colors p-4 flex flex-col justify-between gap-3"
-                  >
-                    <div className="flex items-start gap-3">
-                      <div
-                        className="w-11 h-11 rounded-full shrink-0 border border-white/25 shadow-inner"
-                        style={{
-                          background: `radial-gradient(circle at 32% 28%, ${planet.accentHex} 0%, ${planet.skyColor} 58%, ${planet.groundHex} 100%)`,
-                          boxShadow: `0 0 18px ${planet.accentHex}33`,
-                        }}
-                        aria-hidden="true"
-                      />
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center justify-between gap-2">
-                          <h3 className="font-display font-bold text-base text-amber-50 truncate">
-                            {planet.defaultPlanetName}
-                          </h3>
-                          <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-[#071417] border border-teal-200/15 text-teal-200 shrink-0">
-                            {planet.defaultGravity.toFixed(2)}g
-                          </span>
-                        </div>
-                        <div className="text-xs font-semibold text-amber-300/95 mt-0.5 truncate">
-                          {planet.title}
-                        </div>
-                        <div className="flex items-center gap-2 mt-1 text-[11px] text-teal-200/75 flex-wrap">
-                          <span>{biomeCfg.label}</span>
-                          <span className="text-teal-500/70">•</span>
-                          <span>{questMeta.title}</span>
+              {planets
+                .filter((p) => {
+                  const isHardcore = (p.difficultyStars ?? 3) >= 4;
+                  if (planetFilter === 'hardcore') return isHardcore;
+                  if (planetFilter === 'base') return !isHardcore;
+                  return true;
+                })
+                .map((planet) => {
+                  const biomeCfg = ADVENTURE_BIOME_CONFIGS[planet.biome];
+                  const questMeta = ADVENTURE_QUEST_META[planet.questType];
+                  const isLaunching = launchingId === planet.id;
+                  const stars = planet.difficultyStars ?? 3;
+                  const isHardcore = stars >= 4;
+                  const rewardMult = planet.rewardMultiplier ?? 1;
+                  const planetClears = questProgress.completedPlanets[planet.id]?.clears ?? 0;
+                  return (
+                    <article
+                      key={planet.id}
+                      data-testid={`planet-card-${planet.id}`}
+                      className={`group relative rounded-2xl border bg-[#0a1e23]/92 transition-colors p-4 flex flex-col justify-between gap-3 ${
+                        stars >= 5
+                          ? 'border-rose-400/45 hover:border-rose-300/80'
+                          : isHardcore
+                            ? 'border-amber-400/35 hover:border-amber-300/75'
+                            : 'border-teal-200/15 hover:border-amber-400/45'
+                      }`}
+                    >
+                      <div className="flex items-start gap-3">
+                        <div
+                          className="w-11 h-11 rounded-full shrink-0 border border-white/25 shadow-inner"
+                          style={{
+                            background: `radial-gradient(circle at 32% 28%, ${planet.accentHex} 0%, ${planet.skyColor} 58%, ${planet.groundHex} 100%)`,
+                            boxShadow: `0 0 18px ${planet.accentHex}33`,
+                          }}
+                          aria-hidden="true"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <h3 className="font-display font-bold text-base text-amber-50 truncate">
+                              {planet.defaultPlanetName}
+                            </h3>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <span
+                                className={`font-mono text-[10px] font-bold px-1.5 py-0.5 rounded border ${
+                                  stars >= 5
+                                    ? 'bg-rose-950/90 border-rose-400/60 text-rose-200'
+                                    : isHardcore
+                                      ? 'bg-amber-950/90 border-amber-400/55 text-amber-200'
+                                      : 'bg-[#071417] border-teal-200/15 text-amber-300/90'
+                                }`}
+                                title={`Сложность: ${stars} из 5`}
+                              >
+                                {'★'.repeat(stars)}
+                              </span>
+                              <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-[#071417] border border-teal-200/15 text-teal-200">
+                                {planet.defaultGravity.toFixed(2)}g
+                              </span>
+                            </div>
+                          </div>
+                          <div className="text-xs font-semibold text-amber-300/95 mt-0.5 truncate">
+                            {planet.title}
+                          </div>
+                          <div className="flex items-center gap-2 mt-1 text-[11px] text-teal-200/75 flex-wrap">
+                            <span>{biomeCfg.label}</span>
+                            <span className="text-teal-500/70">•</span>
+                            <span>{questMeta.title}</span>
+                            {rewardMult > 1.05 && (
+                              <>
+                                <span className="text-teal-500/70">•</span>
+                                <span className="font-mono font-bold text-emerald-300">
+                                  ×{rewardMult.toFixed(2)} лут
+                                </span>
+                              </>
+                            )}
+                            {planetClears > 0 && (
+                              <span className="font-mono text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-950/90 border border-emerald-400/45 text-emerald-200">
+                                ✓ ×{planetClears} · +2–8 врагов
+                              </span>
+                            )}
+                          </div>
                         </div>
                       </div>
-                    </div>
 
-                    <p className="text-xs text-stone-300/90 leading-relaxed line-clamp-2">
-                      {planet.shortGoal}
-                    </p>
+                      <p className="text-xs text-stone-300/90 leading-relaxed line-clamp-2">
+                        {planet.shortGoal}
+                      </p>
 
-                    <div className="flex items-center justify-between gap-2 pt-2 border-t border-teal-200/10">
-                      <span className="text-[11px] text-teal-100/70 truncate">
-                        {planet.mechanicsTag ?? planet.relicName}
-                      </span>
-                      <button
-                        type="button"
-                        disabled={launchingId !== null}
-                        onClick={() => handleSelectPlanet(planet)}
-                        data-testid={`launch-planet-${planet.id}`}
-                        className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-teal-500/20 hover:bg-amber-400 hover:text-slate-950 border border-teal-300/35 hover:border-amber-300 text-teal-50 font-bold text-xs transition-colors cursor-pointer disabled:opacity-50"
-                      >
-                        <Swords className="w-3.5 h-3.5" />
-                        <span>{isLaunching ? 'Высадка…' : 'Высадиться'}</span>
-                      </button>
-                    </div>
-                  </article>
-                );
-              })}
+                      <div className="flex items-center justify-between gap-2 pt-2 border-t border-teal-200/10">
+                        <span className="text-[11px] text-teal-100/70 truncate">
+                          {planet.mechanicsTag ?? planet.relicName}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={launchingId !== null}
+                          onClick={() => handleSelectPlanet(planet)}
+                          data-testid={`launch-planet-${planet.id}`}
+                          className={`shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border font-bold text-xs transition-colors cursor-pointer disabled:opacity-50 ${
+                            isHardcore
+                              ? 'bg-rose-500/20 hover:bg-amber-400 hover:text-slate-950 border-rose-300/45 hover:border-amber-300 text-rose-50'
+                              : 'bg-teal-500/20 hover:bg-amber-400 hover:text-slate-950 border-teal-300/35 hover:border-amber-300 text-teal-50'
+                          }`}
+                        >
+                          <Swords className="w-3.5 h-3.5" />
+                          <span>{isLaunching ? 'Высадка…' : 'Высадиться'}</span>
+                        </button>
+                      </div>
+                    </article>
+                  );
+                })}
             </div>
           )}
         </section>
@@ -487,6 +571,68 @@ export const StartScreen: React.FC<StartScreenProps> = ({
               </button>
             </div>
           </div>
+
+          {/* Hero-Only Gradual Healing Ration Upgrade Card (1 -> 2 -> 3 per map) */}
+          {(() => {
+            const nextCost = getNextRationUpgradeCost(questProgress.rationLevel);
+            const canAfford = nextCost !== null && questProgress.upgradePoints >= nextCost;
+            return (
+              <div
+                data-testid="ration-upgrade-card"
+                className="rounded-2xl border border-emerald-400/30 bg-[#081d1e]/95 p-3.5 flex flex-col gap-2.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="text-base" aria-hidden="true">🍖</span>
+                    <div>
+                      <div className="text-xs font-bold text-emerald-100">
+                        Полевой паёк героя [H]
+                      </div>
+                      <div className="text-[11px] text-teal-200/75">
+                        Постепенное лечение только героя (+48% HP за 5с)
+                      </div>
+                    </div>
+                  </div>
+                  <span
+                    data-testid="ration-level-badge"
+                    className="font-mono text-xs font-extrabold px-2 py-0.5 rounded-lg bg-emerald-950 border border-emerald-400/50 text-emerald-200 shrink-0"
+                  >
+                    {questProgress.rationLevel}/{RATION_MAX_LEVEL} шт.
+                  </span>
+                </div>
+
+                <div className="flex items-center justify-between text-[11px] text-stone-300/85 bg-[#061416] border border-teal-200/10 rounded-xl px-2.5 py-1.5">
+                  <span>Очки прокачки полигона:</span>
+                  <span
+                    data-testid="ration-points-value"
+                    className="font-mono font-bold text-amber-300"
+                  >
+                    {questProgress.upgradePoints} очк.
+                  </span>
+                </div>
+
+                {nextCost !== null ? (
+                  <button
+                    type="button"
+                    data-testid="upgrade-ration-btn"
+                    disabled={!canAfford}
+                    onClick={onUpgradeRation}
+                    className={`w-full py-2 px-3 rounded-xl border text-xs font-extrabold transition-colors ${
+                      canAfford
+                        ? 'bg-emerald-400 hover:bg-emerald-300 border-emerald-200 text-slate-950 cursor-pointer'
+                        : 'bg-[#0b2326] border-teal-200/15 text-stone-400 cursor-not-allowed'
+                    }`}
+                  >
+                    Улучшить паёк до {questProgress.rationLevel + 1} шт. за карту ({nextCost} очк.)
+                  </button>
+                ) : (
+                  <div className="text-center py-1.5 rounded-xl bg-emerald-500/15 border border-emerald-400/35 text-xs font-bold text-emerald-200">
+                    ✓ Максимум: 3 порции еды на каждую планету
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           <div className="rounded-2xl border border-teal-200/12 bg-[#08191d]/90 p-3.5 text-xs text-stone-300/85 leading-relaxed flex items-start gap-2.5">
             <Shield className="w-4 h-4 text-teal-300 shrink-0 mt-0.5" />

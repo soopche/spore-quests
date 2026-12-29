@@ -4,6 +4,14 @@ import {
   loadAdventurePlanet,
 } from './adventures/planetRegistry';
 import { AdventurePlanetDefinition, AdventurePlanetId } from './adventures/planetTypes';
+import {
+  QuestPolygonProgress,
+  getPlanetClearCount,
+  loadQuestProgress,
+  recordPlanetMissionOutcome,
+  saveQuestProgress,
+  upgradeRationLevel,
+} from './adventures/questProgression';
 import { CreatureBuilder } from './components/CreatureBuilder';
 import { StartScreen } from './components/StartScreen';
 import { WorldScene } from './components/WorldScene';
@@ -35,6 +43,7 @@ export function App() {
   const [screen, setScreen] = useState<AppScreen>('polygon');
   const [heroSave, setHeroSave] = useState<CreatureSaveData>(() => createPresetSave('amphibian'));
   const [difficulty, setDifficulty] = useState<number>(2);
+  const [questProgress, setQuestProgress] = useState<QuestPolygonProgress>(() => loadQuestProgress());
   const [adventure, setAdventure] = useState<ActiveAdventureState | null>(null);
   const [bootMessage, setBootMessage] = useState<string | null>(null);
 
@@ -176,6 +185,32 @@ export function App() {
     setScreen('polygon');
   }, [disconnectMqtt]);
 
+  const handleUpgradeRation = useCallback(() => {
+    setQuestProgress((prev) => {
+      const res = upgradeRationLevel(prev);
+      if (res.upgraded) {
+        saveQuestProgress(res.next);
+        return res.next;
+      }
+      return prev;
+    });
+  }, []);
+
+  const handleMissionOutcome = useCallback(
+    (planetId: AdventurePlanetId, status: 'victory' | 'evacuated' | 'defeat', bonusPoints = 0) => {
+      setQuestProgress((prev) => {
+        const updated = recordPlanetMissionOutcome(prev, planetId, status);
+        const withBonus: QuestPolygonProgress = {
+          ...updated,
+          upgradePoints: updated.upgradePoints + Math.max(0, Math.round(bonusPoints)),
+        };
+        saveQuestProgress(withBonus);
+        return withBonus;
+      });
+    },
+    []
+  );
+
   if (bootMessage) {
     return (
       <div className="h-screen w-screen bg-[#0a1e23] text-stone-100 flex flex-col items-center justify-center gap-3 p-6">
@@ -187,15 +222,27 @@ export function App() {
   }
 
   if (screen === 'adventure' && adventure) {
+    const localClears = getPlanetClearCount(questProgress, adventure.planet.id);
+    const spaceClears =
+      typeof adventure.mission.clearCount === 'number' && Number.isFinite(adventure.mission.clearCount)
+        ? Math.max(0, Math.round(adventure.mission.clearCount))
+        : 0;
+    const effectiveClearCount = Math.max(localClears, spaceClears);
+    const effectiveRationLevel: 1 | 2 | 3 =
+      adventure.mission.rationLevel ?? questProgress.rationLevel;
+
     return (
       <WorldScene
         key={adventure.mission.missionInstanceId}
         save={adventure.tempSave}
         adventureMission={adventure.mission}
         adventurePlanet={adventure.planet}
+        rationLevel={effectiveRationLevel}
+        planetClearCount={effectiveClearCount}
         mqttClient={mqttClientRef.current}
         mqttSnapshot={mqttSnapshot}
         onExitToPolygon={handleExitToPolygon}
+        onMissionOutcome={handleMissionOutcome}
       />
     );
   }
@@ -218,9 +265,11 @@ export function App() {
     <StartScreen
       heroSave={heroSave}
       difficulty={difficulty}
+      questProgress={questProgress}
       onChangeDifficulty={setDifficulty}
       onLaunchPlanet={handleLaunchFromPolygon}
       onOpenBuilder={() => setScreen('editor')}
+      onUpgradeRation={handleUpgradeRation}
     />
   );
 }

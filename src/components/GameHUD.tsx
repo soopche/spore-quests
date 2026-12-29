@@ -49,12 +49,26 @@ export interface FloatingDamageItem {
   alpha: number;
 }
 
+export interface WorldHpBarItem {
+  id: string;
+  name: string;
+  hp: number;
+  maxHp: number;
+  x: number;
+  y: number;
+  isMiniBoss?: boolean;
+}
+
 export interface LookedTargetInfo {
   title: string;
   subtitle?: string;
+  hp?: number;
+  maxHp?: number;
   hpPct?: number;
   interactKey?: string;
   color: string;
+  isHostile?: boolean;
+  isBoss?: boolean;
 }
 
 export interface CoopTeammateMarker {
@@ -104,13 +118,23 @@ export interface HudSnapshot {
   guardActiveSec: number;
   guardCooldownSec: number;
   isFlying: boolean;
+  isSwimming?: boolean;
+  isUnderwater?: boolean;
+  oxygen?: number;
+  inBubbleGeyser?: boolean;
+  oxygenSuffocating?: boolean;
   reconCamActive: boolean;
   cursorFree: boolean;
   playerStunTimer: number;
   playerPoisonTimer: number;
+  rationCharges?: number;
+  rationMaxCharges?: number;
+  rationHealRemainingSec?: number;
+  rationHealProgress?: number;
   hitmarkerActive: boolean;
   rearDanger: boolean;
   lookedTarget: LookedTargetInfo | null;
+  worldHpBars?: WorldHpBarItem[];
   contextHint: string | null;
   toast: string | null;
   floatingDamages: FloatingDamageItem[];
@@ -150,6 +174,7 @@ export interface GameHUDProps {
   onToggleReconCam: () => void;
   onCycleMeleeWeapon: () => void;
   onTriggerGuard: () => void;
+  onUseRation?: () => void;
   onTriggerInteract: () => void;
   onSquadCommand: (cmd: SquadCommand) => void;
   onCycleFormation: () => void;
@@ -190,6 +215,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
   onToggleReconCam,
   onCycleMeleeWeapon,
   onTriggerGuard,
+  onUseRation,
   onTriggerInteract,
   onSquadCommand,
   onCycleFormation,
@@ -253,6 +279,50 @@ export const GameHUD: React.FC<GameHUDProps> = ({
             background: 'radial-gradient(circle at 50% 50%, transparent 55%, rgba(185, 28, 28, 0.42) 100%)',
           }}
         />
+      )}
+
+      {/* Floating World HP Bars Above Wounded Mobs (Screen-Space Projection) */}
+      {gameState === 'playing' && !modalOpen && hud.worldHpBars && hud.worldHpBars.length > 0 && (
+        <div className="fixed inset-0 pointer-events-none overflow-hidden z-14">
+          {hud.worldHpBars.map((bar) => {
+            const pct = Math.max(0, Math.min(100, Math.round((bar.hp / Math.max(1, bar.maxHp)) * 100)));
+            return (
+              <div
+                key={bar.id}
+                data-testid="world-mob-hp-bar"
+                className="absolute -translate-x-1/2 -translate-y-full flex flex-col items-center"
+                style={{ left: `${bar.x}px`, top: `${bar.y}px` }}
+              >
+                <div
+                  className={`rounded px-1.5 py-0.5 text-[9px] font-bold leading-tight whitespace-nowrap shadow-md border ${
+                    bar.isMiniBoss
+                      ? 'bg-[#201206]/92 border-amber-400/70 text-amber-200'
+                      : 'bg-[#17090d]/90 border-rose-400/45 text-rose-100'
+                  }`}
+                >
+                  {bar.name}{' '}
+                  <span className="font-mono-num text-[8px] opacity-85">
+                    {bar.hp}/{bar.maxHp}
+                  </span>
+                </div>
+                <div
+                  className={`mt-0.5 h-1.5 rounded-full bg-black/75 border border-white/20 overflow-hidden shadow ${
+                    bar.isMiniBoss ? 'w-20' : 'w-14'
+                  }`}
+                >
+                  <div
+                    className={`h-full rounded-full ${
+                      bar.isMiniBoss
+                        ? 'bg-gradient-to-r from-amber-500 to-yellow-300'
+                        : 'bg-gradient-to-r from-rose-600 to-rose-400'
+                    }`}
+                    style={{ width: `${pct}%` }}
+                  />
+                </div>
+              </div>
+            );
+          })}
+        </div>
       )}
 
       {/* Floating Damage Numbers */}
@@ -352,9 +422,13 @@ export const GameHUD: React.FC<GameHUDProps> = ({
           {hud.lookedTarget && (
             <div
               data-testid="look-target-badge"
-              className="absolute bottom-full mb-3 rounded-lg bg-[#08191e]/92 border border-white/15 px-2.5 py-1 text-center shadow-lg"
+              className={`absolute bottom-full mb-3 min-w-[168px] rounded-xl border px-3 py-1.5 text-center shadow-xl ${
+                hud.lookedTarget.isHostile
+                  ? 'bg-[#19090f]/94 border-rose-400/60'
+                  : 'bg-[#08191e]/92 border-emerald-400/35'
+              }`}
             >
-              <div className="text-[11px] font-bold whitespace-nowrap" style={{ color: hud.lookedTarget.color }}>
+              <div className="text-[11px] font-extrabold whitespace-nowrap" style={{ color: hud.lookedTarget.color }}>
                 {hud.lookedTarget.title}
                 {hud.lookedTarget.interactKey && (
                   <span className="ml-1.5 rounded bg-amber-400 px-1 py-0.5 text-[9px] text-slate-950 font-extrabold">
@@ -363,14 +437,59 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                 )}
               </div>
               {hud.lookedTarget.subtitle && (
-                <div className="text-[9px] text-stone-300 whitespace-nowrap">{hud.lookedTarget.subtitle}</div>
+                <div className="text-[9px] font-semibold text-stone-300/90 whitespace-nowrap">
+                  {hud.lookedTarget.subtitle}
+                </div>
               )}
               {hud.lookedTarget.hpPct !== undefined && (
-                <div className="mt-1 h-1 w-24 mx-auto rounded-full bg-black/50 overflow-hidden">
-                  <div
-                    className="h-full rounded-full bg-rose-400"
-                    style={{ width: `${Math.max(0, Math.min(100, hud.lookedTarget.hpPct))}%` }}
-                  />
+                <div className="mt-1">
+                  <div className="h-1.5 w-36 mx-auto rounded-full bg-black/65 border border-white/15 overflow-hidden">
+                    <div
+                      className={`h-full rounded-full ${
+                        hud.lookedTarget.isHostile
+                          ? 'bg-gradient-to-r from-rose-600 to-rose-400'
+                          : 'bg-gradient-to-r from-emerald-500 to-teal-300'
+                      }`}
+                      style={{ width: `${Math.max(0, Math.min(100, hud.lookedTarget.hpPct))}%` }}
+                    />
+                  </div>
+                  {hud.lookedTarget.hp !== undefined && hud.lookedTarget.maxHp !== undefined && (
+                    <div className="mt-0.5 font-mono-num text-[9px] font-bold text-stone-200/90">
+                      {hud.lookedTarget.hp} / {hud.lookedTarget.maxHp} HP
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Target Plate fallback when cursor is free & hostile was recently attacked */}
+      {gameState === 'playing' && !modalOpen && hud.cursorFree && hud.lookedTarget?.isHostile && (
+        <div
+          data-testid="look-target-badge"
+          className="fixed top-24 left-1/2 -translate-x-1/2 z-25 min-w-[180px] rounded-xl bg-[#19090f]/94 border border-rose-400/60 px-3 py-1.5 text-center shadow-xl pointer-events-none"
+        >
+          <div className="text-[11px] font-extrabold whitespace-nowrap" style={{ color: hud.lookedTarget.color }}>
+            {hud.lookedTarget.title}
+          </div>
+          {hud.lookedTarget.subtitle && (
+            <div className="text-[9px] font-semibold text-stone-300/90 whitespace-nowrap">
+              {hud.lookedTarget.subtitle}
+            </div>
+          )}
+          {hud.lookedTarget.hpPct !== undefined && (
+            <div className="mt-1">
+              <div className="h-1.5 w-36 mx-auto rounded-full bg-black/65 border border-white/15 overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-rose-600 to-rose-400"
+                  style={{ width: `${Math.max(0, Math.min(100, hud.lookedTarget.hpPct))}%` }}
+                />
+              </div>
+              {hud.lookedTarget.hp !== undefined && hud.lookedTarget.maxHp !== undefined && (
+                <div className="mt-0.5 font-mono-num text-[9px] font-bold text-stone-200/90">
+                  {hud.lookedTarget.hp} / {hud.lookedTarget.maxHp} HP
                 </div>
               )}
             </div>
@@ -432,83 +551,167 @@ export const GameHUD: React.FC<GameHUDProps> = ({
             )}
           </div>
 
-          {adventureHud.bossHud && (
+          {(() => {
+            const activeBosses =
+              adventureHud.bossHudList && adventureHud.bossHudList.length > 0
+                ? adventureHud.bossHudList
+                : adventureHud.bossHud
+                  ? [adventureHud.bossHud]
+                  : [];
+            if (activeBosses.length === 0) return null;
+            return (
+              <div className={activeBosses.length > 1 ? 'grid grid-cols-1 sm:grid-cols-2 gap-1.5' : 'space-y-1.5'}>
+                {activeBosses.map((bh, bIdx) => (
+                  <div
+                    key={`${bh.name}_${bIdx}`}
+                    data-testid={bIdx === 0 ? 'adventure-boss-bar' : `adventure-boss-bar-${bIdx + 1}`}
+                    className={`rounded-xl bg-[#180a0d]/95 border px-3 py-2 shadow-2xl ${
+                      bh.enraged
+                        ? 'border-red-500 ring-1 ring-red-400/70'
+                        : bh.phase === 3
+                          ? 'border-rose-400/95'
+                          : bh.phase === 2
+                            ? 'border-amber-400/85'
+                            : 'border-rose-500/60'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 text-[11px] mb-0.5">
+                      <span className="inline-flex items-center gap-1.5 font-display font-bold text-amber-200 truncate">
+                        <Skull className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                        <span className="truncate">{bh.name}</span>
+                        <span className="shrink-0 rounded bg-amber-400 px-1.5 py-0.5 text-[9px] font-extrabold uppercase text-slate-950">
+                          Ф.{bh.phase}/{bh.maxPhases}
+                        </span>
+                      </span>
+                      <span className="shrink-0 font-mono-num tabular-nums text-[10px] font-bold text-rose-200">
+                        {bh.hp} / {bh.maxHp}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-1.5 text-[9px] text-rose-200/90 mb-1">
+                      <span className="truncate">{bh.enraged ? '🔥 БРАТСКАЯ ЯРОСТЬ +35%' : bh.roleBadgeRu}</span>
+                      {bh.meleeShieldActive && (
+                        <span className="shrink-0 rounded bg-cyan-500/25 border border-cyan-300/60 px-1.5 py-0.5 text-[9px] font-extrabold text-cyan-100">
+                          ЩИТ -40%
+                        </span>
+                      )}
+                    </div>
+                    <div className="relative h-2.5 w-full rounded-full bg-black/65 overflow-hidden border border-white/10">
+                      <div
+                        className={`h-full rounded-full transition-all duration-150 ${
+                          bh.enraged
+                            ? 'bg-red-500'
+                            : bh.phase === 3
+                              ? 'bg-rose-500'
+                              : bh.phase === 2
+                                ? 'bg-amber-500'
+                                : 'bg-rose-600'
+                        }`}
+                        style={{
+                          width: `${Math.max(0, Math.min(100, (bh.hp / Math.max(1, bh.maxHp)) * 100))}%`,
+                        }}
+                      />
+                      {bh.maxPhases === 2 && (
+                        <span
+                          aria-hidden="true"
+                          data-testid="boss-phase-tick-50"
+                          className="absolute top-0 bottom-0 left-[50%] w-[2px] bg-white/80"
+                        />
+                      )}
+                      {bh.maxPhases >= 3 && (
+                        <>
+                          <span
+                            aria-hidden="true"
+                            data-testid="boss-phase-tick-33"
+                            className="absolute top-0 bottom-0 left-[33.33%] w-[2px] bg-white/80"
+                          />
+                          <span
+                            aria-hidden="true"
+                            data-testid="boss-phase-tick-66"
+                            className="absolute top-0 bottom-0 left-[66.66%] w-[2px] bg-white/80"
+                          />
+                        </>
+                      )}
+                    </div>
+                    {bh.warning && (
+                      <div
+                        data-testid="adventure-boss-warning"
+                        className="mt-1.5 rounded-lg bg-rose-600/95 border border-amber-300/70 px-2.5 py-1 text-center text-[10px] font-extrabold text-white shadow-md"
+                      >
+                        {bh.warning}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            );
+          })()}
+
+          {adventureHud.lavaWarning && (
             <div
-              data-testid="adventure-boss-bar"
-              className={`rounded-xl bg-[#180a0d]/95 border px-3 py-2 shadow-2xl ${
-                adventureHud.bossHud.phase === 3
-                  ? 'border-rose-400/95'
-                  : adventureHud.bossHud.phase === 2
-                    ? 'border-amber-400/85'
-                    : 'border-rose-500/60'
+              data-testid="adventure-lava-warning"
+              className={`rounded-xl px-3 py-1.5 shadow-xl border text-[11px] font-extrabold flex items-center justify-between gap-2 ${
+                adventureHud.lavaWarning.isDangerous
+                  ? 'bg-red-950/95 border-orange-400 text-orange-100'
+                  : 'bg-amber-950/95 border-amber-400/80 text-amber-100'
               }`}
             >
-              <div className="flex items-center justify-between gap-2 text-[11px] mb-0.5">
-                <span className="inline-flex items-center gap-1.5 font-display font-bold text-amber-200 truncate">
-                  <Skull className="w-3.5 h-3.5 text-rose-400 shrink-0" />
-                  <span className="truncate">{adventureHud.bossHud.name}</span>
-                  <span className="shrink-0 rounded bg-amber-400 px-1.5 py-0.5 text-[9px] font-extrabold uppercase text-slate-950">
-                    ФАЗА {adventureHud.bossHud.phase}/{adventureHud.bossHud.maxPhases}
-                  </span>
-                </span>
-                <span className="shrink-0 font-mono-num tabular-nums text-[10px] font-bold text-rose-200">
-                  {adventureHud.bossHud.hp} / {adventureHud.bossHud.maxHp}
-                </span>
+              <span className="truncate">{adventureHud.lavaWarning.text}</span>
+              <span className="font-mono-num text-[10px] shrink-0 text-amber-300">
+                {Math.round(adventureHud.lavaWarning.progress * 100)}%
+              </span>
+            </div>
+          )}
+
+          {adventureHud.windHud && (
+            <div
+              data-testid="adventure-wind-hud"
+              className={`rounded-xl px-3 py-1.5 shadow-xl border text-[11px] font-bold flex items-center justify-between gap-2 ${
+                adventureHud.windHud.active
+                  ? 'bg-sky-950/95 border-cyan-300 text-cyan-100'
+                  : 'bg-slate-900/94 border-sky-400/50 text-sky-200'
+              }`}
+            >
+              <span>
+                {adventureHud.windHud.active ? '🌪 УРАГАН' : '💨 Скоро порыв'}:{' '}
+                <span className="text-amber-200">{adventureHud.windHud.directionLabel}</span>
+              </span>
+              <span className="font-mono-num text-[10px] shrink-0">
+                {adventureHud.windHud.sheltered
+                  ? 'За укрытием ✓'
+                  : `${adventureHud.windHud.secondsRemaining.toFixed(1)}с`}
+              </span>
+            </div>
+          )}
+
+          {adventureHud.valveHoldHud && (
+            <div
+              data-testid="adventure-valve-hud"
+              className="rounded-xl bg-[#0b1f29]/95 border border-cyan-400/65 px-3 py-1.5 shadow-xl"
+            >
+              <div className="flex items-center justify-between text-[10px] font-bold text-cyan-100 mb-1">
+                <span>Удерживайте [E] · {adventureHud.valveHoldHud.label}</span>
+                <span className="font-mono-num">{Math.round(adventureHud.valveHoldHud.progress * 100)}%</span>
               </div>
-              <div className="flex items-center justify-between gap-1.5 text-[9px] text-rose-200/90 mb-1">
-                <span className="truncate">{adventureHud.bossHud.roleBadgeRu}</span>
-                {adventureHud.bossHud.meleeShieldActive && (
-                  <span className="shrink-0 rounded bg-cyan-500/25 border border-cyan-300/60 px-1.5 py-0.5 text-[9px] font-extrabold text-cyan-100">
-                    ЩИТ -40%
-                  </span>
-                )}
-              </div>
-              <div className="relative h-2.5 w-full rounded-full bg-black/65 overflow-hidden border border-white/10">
+              <div className="h-2 rounded-full bg-black/60 overflow-hidden border border-white/10">
                 <div
-                  className={`h-full rounded-full transition-all duration-150 ${
-                    adventureHud.bossHud.phase === 3
-                      ? 'bg-rose-500'
-                      : adventureHud.bossHud.phase === 2
-                        ? 'bg-amber-500'
-                        : 'bg-rose-600'
-                  }`}
-                  style={{
-                    width: `${Math.max(
-                      0,
-                      Math.min(100, (adventureHud.bossHud.hp / Math.max(1, adventureHud.bossHud.maxHp)) * 100)
-                    )}%`,
-                  }}
+                  className="h-full bg-cyan-400 transition-all duration-75"
+                  style={{ width: `${Math.round(adventureHud.valveHoldHud.progress * 100)}%` }}
                 />
-                {adventureHud.bossHud.maxPhases === 2 && (
-                  <span
-                    aria-hidden="true"
-                    data-testid="boss-phase-tick-50"
-                    className="absolute top-0 bottom-0 left-[50%] w-[2px] bg-white/80"
-                  />
-                )}
-                {adventureHud.bossHud.maxPhases >= 3 && (
-                  <>
-                    <span
-                      aria-hidden="true"
-                      data-testid="boss-phase-tick-33"
-                      className="absolute top-0 bottom-0 left-[33.33%] w-[2px] bg-white/80"
-                    />
-                    <span
-                      aria-hidden="true"
-                      data-testid="boss-phase-tick-66"
-                      className="absolute top-0 bottom-0 left-[66.66%] w-[2px] bg-white/80"
-                    />
-                  </>
-                )}
               </div>
-              {adventureHud.bossHud.warning && (
-                <div
-                  data-testid="adventure-boss-warning"
-                  className="mt-1.5 rounded-lg bg-rose-600/95 border border-amber-300/70 px-2.5 py-1 text-center text-[11px] font-extrabold text-white shadow-md"
-                >
-                  {adventureHud.bossHud.warning}
-                </div>
-              )}
+            </div>
+          )}
+
+          {adventureHud.colosseumWaveHud && (
+            <div
+              data-testid="adventure-colosseum-wave-hud"
+              className="rounded-xl bg-[#1f1308]/94 border border-amber-400/60 px-3 py-1.5 shadow-xl flex items-center justify-between gap-2 text-[11px]"
+            >
+              <span className="font-extrabold text-amber-200">
+                ⚔ Колизей · Волна {adventureHud.colosseumWaveHud.wave}/{adventureHud.colosseumWaveHud.totalWaves}
+              </span>
+              <span className="font-mono-num text-[10px] font-bold text-rose-300 shrink-0">
+                Врагов: {adventureHud.colosseumWaveHud.aliveCount}
+              </span>
             </div>
           )}
 
@@ -694,6 +897,51 @@ export const GameHUD: React.FC<GameHUDProps> = ({
               </span>
             </button>
 
+            {/* Hero-only Gradual Healing Food Ration [H] / [3] */}
+            {(() => {
+              const rCharges = hud.rationCharges ?? 1;
+              const rMax = hud.rationMaxCharges ?? 1;
+              const rRem = hud.rationHealRemainingSec ?? 0;
+              const rActive = rRem > 0.05;
+              const rDisabled = !rActive && rCharges <= 0;
+              return (
+                <button
+                  type="button"
+                  data-testid="ration-heal-btn"
+                  data-charges={rCharges}
+                  data-max-charges={rMax}
+                  disabled={rDisabled}
+                  onClick={() => onUseRation?.()}
+                  title="Полевой паёк [H] или [3]: постепенное лечение только героя (+48% HP за 5с)"
+                  className={`mt-1 w-full rounded-lg border px-2 py-1 text-[10px] font-bold transition ${
+                    rActive
+                      ? 'bg-emerald-500/35 border-emerald-300 text-emerald-50 shadow-[0_0_12px_rgba(52,211,153,0.45)]'
+                      : rDisabled
+                        ? 'bg-white/5 border-white/10 text-stone-500 cursor-not-allowed'
+                        : 'bg-emerald-500/14 border-emerald-400/35 text-emerald-100 hover:bg-emerald-500/25 cursor-pointer'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="inline-flex items-center gap-1">
+                      <span aria-hidden="true">🍖</span>
+                      <span>{rActive ? 'Лечение…' : 'Еда [H]'}</span>
+                    </span>
+                    <span className="font-mono-num text-[9px] text-emerald-200">
+                      {rActive ? `+HP ${rRem.toFixed(1)}с` : `${rCharges}/${rMax}`}
+                    </span>
+                  </div>
+                  {rActive && (
+                    <div className="mt-1 h-1 w-full rounded-full bg-black/45 overflow-hidden">
+                      <div
+                        className="h-full rounded-full bg-emerald-300 transition-all duration-100"
+                        style={{ width: `${Math.round((hud.rationHealProgress ?? 0) * 100)}%` }}
+                      />
+                    </div>
+                  )}
+                </button>
+              );
+            })()}
+
             {(hud.playerPoisonTimer > 0.05 || hud.playerStunTimer > 0.05) && (
               <div className="mt-1 flex flex-col gap-1">
                 {hud.playerStunTimer > 0.05 && (
@@ -838,7 +1086,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
             type="button"
             data-testid="focus-mode-btn"
             onClick={onToggleFocusMode}
-            aria-label="Показать интерфейс (H)"
+            aria-label="Показать интерфейс (U)"
             className="rounded-xl bg-amber-400 text-slate-950 border border-amber-200 p-1.5 shadow-lg cursor-pointer"
           >
             <Eye className="w-3.5 h-3.5" />
@@ -1022,9 +1270,52 @@ export const GameHUD: React.FC<GameHUDProps> = ({
         </div>
       )}
 
+      {/* UNDERWATER OXYGEN BAR (shown when submerged or recovering oxygen) */}
+      {gameState === 'playing' &&
+        !modalOpen &&
+        (hud.isUnderwater || (typeof hud.oxygen === 'number' && hud.oxygen < 99)) && (
+          <div
+            data-testid="oxygen-bar-hud"
+            className={`fixed bottom-[126px] left-1/2 -translate-x-1/2 z-30 w-64 rounded-xl border px-3 py-1.5 shadow-2xl pointer-events-none ${
+              hud.oxygenSuffocating
+                ? 'bg-rose-950/95 border-rose-400'
+                : hud.inBubbleGeyser
+                  ? 'bg-cyan-950/95 border-cyan-300'
+                  : 'bg-[#07202b]/94 border-cyan-400/55'
+            }`}
+          >
+            <div className="flex items-center justify-between text-[10px] font-extrabold mb-1">
+              <span
+                className={
+                  hud.oxygenSuffocating
+                    ? 'text-rose-200'
+                    : hud.inBubbleGeyser
+                      ? 'text-cyan-200'
+                      : 'text-sky-200'
+                }
+              >
+                {hud.oxygenSuffocating
+                  ? '⚠ УДУШЬЕ! Всплывайте!'
+                  : hud.inBubbleGeyser
+                    ? '🫧 Пузырьковый гейзер · +O₂'
+                    : '🫧 Кислород (Пробел ↑ · C ↓)'}
+              </span>
+              <span className="font-mono-num text-cyan-100">{Math.round(hud.oxygen ?? 100)}%</span>
+            </div>
+            <div className="h-2 rounded-full bg-black/60 overflow-hidden border border-white/10">
+              <div
+                className={`h-full rounded-full transition-all duration-100 ${
+                  (hud.oxygen ?? 100) <= 25 ? 'bg-rose-500' : 'bg-cyan-400'
+                }`}
+                style={{ width: `${Math.max(0, Math.min(100, hud.oxygen ?? 100))}%` }}
+              />
+            </div>
+          </div>
+        )}
+
       {/* TOAST & CONTEXT HINT */}
       {hud.toast && (
-        <div className="fixed bottom-[150px] sm:bottom-24 left-1/2 -translate-x-1/2 z-40 max-w-[92vw] sm:max-w-none text-center rounded-xl bg-[#0a1f25]/96 border border-teal-300/40 px-3.5 py-1.5 text-[11px] font-semibold text-teal-100 shadow-xl pointer-events-none">
+        <div className="fixed bottom-[174px] sm:bottom-[164px] left-1/2 -translate-x-1/2 z-40 max-w-[92vw] sm:max-w-none text-center rounded-xl bg-[#0a1f25]/96 border border-teal-300/40 px-3.5 py-1.5 text-[11px] font-semibold text-teal-100 shadow-xl pointer-events-none">
           {hud.toast}
         </div>
       )}
@@ -1125,6 +1416,27 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                 {ammoCount}/{ammoRule.maxStack}
               </span>
             </div>
+            <button
+              type="button"
+              data-testid="dock-ration-btn"
+              disabled={(hud.rationCharges ?? 1) <= 0 && (hud.rationHealRemainingSec ?? 0) <= 0.05}
+              onClick={() => onUseRation?.()}
+              title="Еда [H] / [3]: постепенное лечение героя"
+              className={`rounded-lg px-2 py-1 font-bold flex items-center gap-1 transition ${
+                (hud.rationHealRemainingSec ?? 0) > 0.05
+                  ? 'bg-emerald-500/40 text-emerald-100 border border-emerald-300/70'
+                  : (hud.rationCharges ?? 1) <= 0
+                    ? 'bg-white/5 text-stone-500 cursor-not-allowed'
+                    : 'bg-emerald-500/18 hover:bg-emerald-500/30 text-emerald-200 cursor-pointer'
+              }`}
+            >
+              <span aria-hidden="true">🍖</span>
+              <span>Еда</span>
+              <span className="font-mono-num text-[9px]">
+                {hud.rationCharges ?? 1}/{hud.rationMaxCharges ?? 1}
+              </span>
+              <span className="text-[9px] text-emerald-300/80">[H]</span>
+            </button>
           </div>
 
           {/* Pure Combat Squad Orders */}
