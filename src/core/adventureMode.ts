@@ -811,9 +811,17 @@ export function buildAdventureResultPayload(
 ): AdventureToSpaceResult {
   const diff = Math.max(1, Math.min(10, params.mission.difficulty));
   const diffMult = 1 + (diff - 1) * 0.3;
+  const diffScale = 1 + (Math.min(5, diff) - 1) * 0.26 + Math.max(0, diff - 5) * 0.1;
   const hardcoreMult = Math.max(1, Math.min(3.5, params.rewardMultiplier ?? 1));
+  const hardcoreScale = 1 + (hardcoreMult - 1) * 0.3;
   const victoryBonus = params.status === 'victory' ? 1 : params.status === 'evacuated' ? 0.45 : 0.2;
   const bossBonusMult = params.bossDefeated ? 1 : 0;
+
+  const prevClears =
+    typeof params.mission.clearCount === 'number' && Number.isFinite(params.mission.clearCount)
+      ? Math.max(0, Math.round(params.mission.clearCount))
+      : undefined;
+  const clearBonusMult = 1 + Math.min(0.2, (prevClears ?? 0) * 0.04);
 
   const isDefeat = params.status === 'defeat';
 
@@ -825,28 +833,38 @@ export function buildAdventureResultPayload(
       diffMult *
       (1 + (hardcoreMult - 1) * 0.5)
   );
+
+  const rawDnaBase =
+    (46 * victoryBonus +
+      Math.min(18, params.kills) * 2.4 +
+      Math.min(3, params.relics.length) * 14 +
+      bossBonusMult * 26) *
+      diffScale *
+      hardcoreScale *
+      clearBonusMult +
+    Math.max(0, Math.round(params.bonusDnaLoot ?? 0));
   const dnaLoot = isDefeat
     ? 0
-    : Math.round(
-        (120 * victoryBonus +
-          params.kills * 18 +
-          params.relics.length * 85 +
-          bossBonusMult * 160) *
-          diffMult *
-          hardcoreMult
-      ) + Math.max(0, Math.round(params.bonusDnaLoot ?? 0));
+    : params.status === 'victory'
+      ? Math.max(60, Math.min(240, Math.round(rawDnaBase)))
+      : Math.min(200, Math.round(rawDnaBase));
+
+  const rawCreditsBase =
+    (130 * victoryBonus +
+      Math.min(18, params.kills) * 6.5 +
+      Math.min(3, params.relics.length) * 34 +
+      Math.min(3, params.capturedCreatures.length) * 24 +
+      (params.planetConquered ? 60 : 0) +
+      bossBonusMult * 70) *
+      diffScale *
+      hardcoreScale *
+      clearBonusMult +
+    Math.max(0, Math.round(params.bonusCreditsLoot ?? 0));
   const creditsLoot = isDefeat
     ? 0
-    : Math.round(
-        (340 * victoryBonus +
-          params.kills * 42 +
-          params.relics.length * 190 +
-          params.capturedCreatures.length * 115 +
-          (params.planetConquered ? 420 : 0) +
-          bossBonusMult * 460) *
-          diffMult *
-          hardcoreMult
-      ) + Math.max(0, Math.round(params.bonusCreditsLoot ?? 0));
+    : params.status === 'victory'
+      ? Math.max(180, Math.min(650, Math.round(rawCreditsBase)))
+      : Math.min(520, Math.round(rawCreditsBase));
 
   // Survivors gain +1 level and +14 maxHp on victorious missions!
   const squadSurvivors: Stage2SquadExportItem[] = params.survivingSquad.map((m) => {
@@ -863,14 +881,12 @@ export function buildAdventureResultPayload(
     };
   });
 
-  const prevClears =
-    typeof params.mission.clearCount === 'number' && Number.isFinite(params.mission.clearCount)
-      ? Math.max(0, Math.round(params.mission.clearCount))
-      : undefined;
   const nextClears =
     prevClears !== undefined
       ? prevClears + (params.status === 'victory' ? 1 : 0)
       : undefined;
+
+  const echoedFoodCharges = params.mission.foodCharges ?? params.mission.rationLevel;
 
   return {
     missionInstanceId: params.mission.missionInstanceId,
@@ -883,7 +899,7 @@ export function buildAdventureResultPayload(
     capturedCreatures: isDefeat ? [] : [...params.capturedCreatures],
     planetConquered: isDefeat ? false : Boolean(params.planetConquered),
     squadSurvivors,
-    ...(params.mission.rationLevel !== undefined ? { rationLevel: params.mission.rationLevel } : {}),
+    ...(echoedFoodCharges !== undefined ? { rationLevel: echoedFoodCharges } : {}),
     ...(nextClears !== undefined ? { clearCount: nextClears } : {}),
   };
 }

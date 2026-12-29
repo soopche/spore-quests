@@ -13,7 +13,6 @@ import {
   Rocket,
   Send,
   Settings,
-  Skull,
   Sliders,
   Smartphone,
   Users,
@@ -159,6 +158,7 @@ export interface GameHUDProps {
   focusMode: boolean;
   muted: boolean;
   isFullscreen: boolean;
+  escHoldProgress?: number;
   autoAimEnabled: boolean;
   touchControlsEnabled: boolean;
   isLocalPolygonTest: boolean;
@@ -200,6 +200,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
   focusMode,
   muted,
   isFullscreen,
+  escHoldProgress = 0,
   autoAimEnabled,
   touchControlsEnabled,
   isLocalPolygonTest,
@@ -551,100 +552,25 @@ export const GameHUD: React.FC<GameHUDProps> = ({
             )}
           </div>
 
-          {(() => {
-            const activeBosses =
-              adventureHud.bossHudList && adventureHud.bossHudList.length > 0
-                ? adventureHud.bossHudList
-                : adventureHud.bossHud
-                  ? [adventureHud.bossHud]
-                  : [];
-            if (activeBosses.length === 0) return null;
-            return (
-              <div className={activeBosses.length > 1 ? 'grid grid-cols-1 sm:grid-cols-2 gap-1.5' : 'space-y-1.5'}>
-                {activeBosses.map((bh, bIdx) => (
-                  <div
-                    key={`${bh.name}_${bIdx}`}
-                    data-testid={bIdx === 0 ? 'adventure-boss-bar' : `adventure-boss-bar-${bIdx + 1}`}
-                    className={`rounded-xl bg-[#180a0d]/95 border px-3 py-2 shadow-2xl ${
-                      bh.enraged
-                        ? 'border-red-500 ring-1 ring-red-400/70'
-                        : bh.phase === 3
-                          ? 'border-rose-400/95'
-                          : bh.phase === 2
-                            ? 'border-amber-400/85'
-                            : 'border-rose-500/60'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2 text-[11px] mb-0.5">
-                      <span className="inline-flex items-center gap-1.5 font-display font-bold text-amber-200 truncate">
-                        <Skull className="w-3.5 h-3.5 text-rose-400 shrink-0" />
-                        <span className="truncate">{bh.name}</span>
-                        <span className="shrink-0 rounded bg-amber-400 px-1.5 py-0.5 text-[9px] font-extrabold uppercase text-slate-950">
-                          Ф.{bh.phase}/{bh.maxPhases}
-                        </span>
-                      </span>
-                      <span className="shrink-0 font-mono-num tabular-nums text-[10px] font-bold text-rose-200">
-                        {bh.hp} / {bh.maxHp}
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between gap-1.5 text-[9px] text-rose-200/90 mb-1">
-                      <span className="truncate">{bh.enraged ? '🔥 БРАТСКАЯ ЯРОСТЬ +35%' : bh.roleBadgeRu}</span>
-                      {bh.meleeShieldActive && (
-                        <span className="shrink-0 rounded bg-cyan-500/25 border border-cyan-300/60 px-1.5 py-0.5 text-[9px] font-extrabold text-cyan-100">
-                          ЩИТ -40%
-                        </span>
-                      )}
-                    </div>
-                    <div className="relative h-2.5 w-full rounded-full bg-black/65 overflow-hidden border border-white/10">
-                      <div
-                        className={`h-full rounded-full transition-all duration-150 ${
-                          bh.enraged
-                            ? 'bg-red-500'
-                            : bh.phase === 3
-                              ? 'bg-rose-500'
-                              : bh.phase === 2
-                                ? 'bg-amber-500'
-                                : 'bg-rose-600'
-                        }`}
-                        style={{
-                          width: `${Math.max(0, Math.min(100, (bh.hp / Math.max(1, bh.maxHp)) * 100))}%`,
-                        }}
-                      />
-                      {bh.maxPhases === 2 && (
-                        <span
-                          aria-hidden="true"
-                          data-testid="boss-phase-tick-50"
-                          className="absolute top-0 bottom-0 left-[50%] w-[2px] bg-white/80"
-                        />
-                      )}
-                      {bh.maxPhases >= 3 && (
-                        <>
-                          <span
-                            aria-hidden="true"
-                            data-testid="boss-phase-tick-33"
-                            className="absolute top-0 bottom-0 left-[33.33%] w-[2px] bg-white/80"
-                          />
-                          <span
-                            aria-hidden="true"
-                            data-testid="boss-phase-tick-66"
-                            className="absolute top-0 bottom-0 left-[66.66%] w-[2px] bg-white/80"
-                          />
-                        </>
-                      )}
-                    </div>
-                    {bh.warning && (
-                      <div
-                        data-testid="adventure-boss-warning"
-                        className="mt-1.5 rounded-lg bg-rose-600/95 border border-amber-300/70 px-2.5 py-1 text-center text-[10px] font-extrabold text-white shadow-md"
-                      >
-                        {bh.warning}
-                      </div>
-                    )}
-                  </div>
-                ))}
+          {escHoldProgress > 0.02 && (
+            <div
+              data-testid="esc-hold-indicator"
+              className="mx-auto w-64 rounded-xl bg-[#07161c]/95 border border-amber-300/60 px-3 py-1.5 shadow-2xl pointer-events-none"
+            >
+              <div className="flex items-center justify-between text-[10px] font-bold text-amber-100 mb-1">
+                <span>Удерживайте Esc — выход из полного экрана</span>
+                <span className="font-mono-num text-amber-300">
+                  {Math.round(escHoldProgress * 100)}%
+                </span>
               </div>
-            );
-          })()}
+              <div className="h-1.5 w-full rounded-full bg-black/60 overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-amber-400 transition-[width] duration-75"
+                  style={{ width: `${Math.round(Math.min(1, escHoldProgress) * 100)}%` }}
+                />
+              </div>
+            </div>
+          )}
 
           {adventureHud.lavaWarning && (
             <div
@@ -897,7 +823,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
               </span>
             </button>
 
-            {/* Hero-only Gradual Healing Food Ration [H] / [3] */}
+            {/* Hero-only Gradual Healing Food Ration [C] */}
             {(() => {
               const rCharges = hud.rationCharges ?? 1;
               const rMax = hud.rationMaxCharges ?? 1;
@@ -912,7 +838,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                   data-max-charges={rMax}
                   disabled={rDisabled}
                   onClick={() => onUseRation?.()}
-                  title="Полевой паёк [H] или [3]: постепенное лечение только героя (+48% HP за 5с)"
+                  title="Еда [C]: постепенное лечение только героя (+48% HP за 5с)"
                   className={`mt-1 w-full rounded-lg border px-2 py-1 text-[10px] font-bold transition ${
                     rActive
                       ? 'bg-emerald-500/35 border-emerald-300 text-emerald-50 shadow-[0_0_12px_rgba(52,211,153,0.45)]'
@@ -924,11 +850,13 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                   <div className="flex items-center justify-between gap-1">
                     <span className="inline-flex items-center gap-1">
                       <span aria-hidden="true">🍖</span>
-                      <span>{rActive ? 'Лечение…' : 'Еда [H]'}</span>
+                      <span>{rActive ? 'Лечение…' : `Еда ${rCharges}/${rMax} [C]`}</span>
                     </span>
-                    <span className="font-mono-num text-[9px] text-emerald-200">
-                      {rActive ? `+HP ${rRem.toFixed(1)}с` : `${rCharges}/${rMax}`}
-                    </span>
+                    {rActive && (
+                      <span className="font-mono-num text-[9px] text-emerald-200">
+                        +HP {rRem.toFixed(1)}с
+                      </span>
+                    )}
                   </div>
                   {rActive && (
                     <div className="mt-1 h-1 w-full rounded-full bg-black/45 overflow-hidden">
@@ -1218,7 +1146,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
               className="rounded-lg bg-white/8 hover:bg-white/15 border border-white/10 py-1.5 px-2 text-[10px] font-semibold text-stone-100 flex items-center justify-center gap-1 cursor-pointer"
             >
               <EyeOff className="w-3.5 h-3.5 text-amber-300" />
-              <span>Фокус [H]</span>
+              <span>Фокус [U]</span>
             </button>
             <button
               type="button"
@@ -1298,7 +1226,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                   ? '⚠ УДУШЬЕ! Всплывайте!'
                   : hud.inBubbleGeyser
                     ? '🫧 Пузырьковый гейзер · +O₂'
-                    : '🫧 Кислород (Пробел ↑ · C ↓)'}
+                    : '🫧 Кислород (Пробел ↑ · Ctrl/Shift ↓)'}
               </span>
               <span className="font-mono-num text-cyan-100">{Math.round(hud.oxygen ?? 100)}%</span>
             </div>
@@ -1421,7 +1349,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
               data-testid="dock-ration-btn"
               disabled={(hud.rationCharges ?? 1) <= 0 && (hud.rationHealRemainingSec ?? 0) <= 0.05}
               onClick={() => onUseRation?.()}
-              title="Еда [H] / [3]: постепенное лечение героя"
+              title="Еда [C]: постепенное лечение героя"
               className={`rounded-lg px-2 py-1 font-bold flex items-center gap-1 transition ${
                 (hud.rationHealRemainingSec ?? 0) > 0.05
                   ? 'bg-emerald-500/40 text-emerald-100 border border-emerald-300/70'
@@ -1435,7 +1363,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
               <span className="font-mono-num text-[9px]">
                 {hud.rationCharges ?? 1}/{hud.rationMaxCharges ?? 1}
               </span>
-              <span className="text-[9px] text-emerald-300/80">[H]</span>
+              <span className="text-[9px] text-emerald-300/80">[C]</span>
             </button>
           </div>
 

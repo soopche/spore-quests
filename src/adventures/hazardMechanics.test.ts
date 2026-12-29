@@ -254,8 +254,8 @@ describe('12-Planet Registry & Hardcore Rewards', () => {
       rewardMultiplier: 1.9,
     });
 
-    assert.ok(hardcoreWin.creditsLoot > baseWin.creditsLoot * 1.7);
-    assert.ok(hardcoreWin.dnaLoot > baseWin.dnaLoot * 1.7);
+    assert.ok(hardcoreWin.creditsLoot > baseWin.creditsLoot && hardcoreWin.creditsLoot <= 650);
+    assert.ok(hardcoreWin.dnaLoot > baseWin.dnaLoot && hardcoreWin.dnaLoot <= 240);
 
     // Crucial rule: defeat ALWAYS returns 0 credits, 0 DNA, 0 relics, XP only!
     const hardcoreDefeat = buildAdventureResultPayload({

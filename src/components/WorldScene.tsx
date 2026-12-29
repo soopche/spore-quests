@@ -39,6 +39,10 @@ import {
 import { CreatureSaveData, SquadCommand } from '../core/dnaContract';
 import { getEraDefinition } from '../core/erasCatalog';
 import {
+  attachFullscreenController,
+  toggleFullscreenManually,
+} from '../core/fullscreenController';
+import {
   GraphicsSettings,
   computeDrawDistanceCaps,
   computeParticleCount,
@@ -211,6 +215,7 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
   const [focusMode, setFocusMode] = useState(false);
   const [muted, setMuted] = useState(soundEngine.isMuted());
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [escHoldProgress, setEscHoldProgress] = useState(0);
   const [autoAimEnabled, setAutoAimEnabled] = useState(true);
   const [touchControlsEnabled, setTouchControlsEnabled] = useState<boolean>(() =>
     readTouchControlsEnabled()
@@ -220,6 +225,8 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
   );
   const [adventureHud, setAdventureHud] = useState<AdventureHudSnapshot | null>(null);
   const [adventureOutcome, setAdventureOutcome] = useState<AdventureToSpaceResult | null>(null);
+  const [defeatEvacNotice, setDefeatEvacNotice] = useState<{ xpGained: number } | null>(null);
+  const defeatRedirectTimerRef = useRef<number | null>(null);
 
   const metrics = useMemo(
     () =>
@@ -357,21 +364,26 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
   }, []);
 
   const handleToggleFullscreen = useCallback(() => {
-    try {
-      if (!document.fullscreenElement) {
-        document.documentElement.requestFullscreen?.().catch(() => {});
-      } else {
-        document.exitFullscreen?.().catch(() => {});
-      }
-    } catch {
-      // ignore iframe fullscreen restrictions
-    }
+    void toggleFullscreenManually();
   }, []);
 
   useEffect(() => {
-    const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
-    document.addEventListener('fullscreenchange', onFsChange);
-    return () => document.removeEventListener('fullscreenchange', onFsChange);
+    const detach = attachFullscreenController({
+      autoEnterOnFirstGesture: true,
+      onShortEscape: () => {
+        if (adventureOutcomeRef.current) return;
+        setGameState((g) => (g === 'playing' ? 'paused' : 'playing'));
+      },
+      onHoldProgress: (progress) => setEscHoldProgress(progress),
+      onFullscreenChange: (active) => setIsFullscreen(active),
+    });
+    return () => {
+      detach();
+      if (defeatRedirectTimerRef.current !== null) {
+        window.clearTimeout(defeatRedirectTimerRef.current);
+        defeatRedirectTimerRef.current = null;
+      }
+    };
   }, []);
 
   const handleReturnToOrbit = useCallback(() => {
@@ -770,13 +782,36 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
         }));
       const payload = adventureLayer.buildResultPayload(resolvedStatus, survivingSquad);
       adventureOutcomeRef.current = payload;
-      setAdventureOutcome(payload);
       onMissionOutcome?.(adventurePlanet.id, resolvedStatus, miniBossBonusPoints);
       if (document.pointerLockElement) {
         document.exitPointerLock?.();
       }
       state.cursorFree = true;
       soundEngine.play(resolvedStatus === 'victory' ? 'horn' : 'hit');
+
+      const isSpaceLaunch = !adventureMission.isLocalDevTest && Boolean(adventureMission.returnUrl);
+      if (isSpaceLaunch) {
+        clearAdventureSession();
+        const targetUrl = buildAdventureResultUrl(payload, adventureMission.returnUrl);
+        if (resolvedStatus === 'defeat') {
+          // Brief 1.2s defeat evacuation banner before automatic return to Orbit (no duplicate modal)
+          setDefeatEvacNotice({ xpGained: payload.xpGained });
+          if (defeatRedirectTimerRef.current !== null) {
+            window.clearTimeout(defeatRedirectTimerRef.current);
+          }
+          defeatRedirectTimerRef.current = window.setTimeout(() => {
+            defeatRedirectTimerRef.current = null;
+            navigateToSpaceUrl(targetUrl);
+          }, 1200);
+        } else {
+          // Immediate #result= handoff back to Space so only Space displays the final report
+          navigateToSpaceUrl(targetUrl);
+        }
+        return;
+      }
+
+      // Local Polygon test launch: show local mission summary modal
+      setAdventureOutcome(payload);
     };
 
     const damageAlly = (ally: AllyActor, rawDamage: number) => {
@@ -882,7 +917,7 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
           if (state.isGuarding) return;
           poisonState = applyPoisonEffect(poisonState, durationSec, dps);
           state.playerPoisonTimer = poisonState.remainingSec;
-          showToast('☠ Вы отравлены ядом! Используйте еду [H] для лечения!', 2.6);
+          showToast('☠ Вы отравлены ядом! Используйте еду [C] для лечения!', 2.6);
         },
         onMiniBossKilled: () => {
           miniBossBonusPoints += 45;
@@ -1328,7 +1363,7 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
 
     const onKeyDown = (e: KeyboardEvent) => {
       const code = e.code;
-      if (code === 'Escape' || code === 'KeyP') {
+      if (code === 'KeyP') {
         if (adventureOutcomeRef.current) return;
         setGameState((g) => (g === 'playing' ? 'paused' : 'playing'));
         return;
@@ -1355,7 +1390,7 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
       if (code === 'Space' && isNewPress) jumpBuffer = 0.14;
       if (code === 'KeyE' && isNewPress) performInteract();
       if (code === 'KeyX' && isNewPress) triggerGuard();
-      if ((code === 'KeyH' || code === 'Digit3') && isNewPress) consumeHealingRation();
+      if (code === 'KeyC' && isNewPress) consumeHealingRation();
       if (code === 'KeyQ' && isNewPress) performRangedAttack();
       if (code === 'KeyF' && isNewPress) performMeleeAttack();
       if (code === 'KeyB' && isNewPress) actionsRef.current.toggleReconCam();
@@ -1553,7 +1588,6 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
 
       const wantSprint = (keys.has('ShiftLeft') || keys.has('ShiftRight')) && state.needs.stamina > 6;
       const wantDive =
-        keys.has('KeyC') ||
         keys.has('ControlLeft') ||
         keys.has('ControlRight') ||
         keys.has('ShiftLeft');
@@ -2796,6 +2830,7 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
         focusMode={focusMode}
         muted={muted}
         isFullscreen={isFullscreen}
+        escHoldProgress={escHoldProgress}
         autoAimEnabled={autoAimEnabled}
         touchControlsEnabled={touchControlsEnabled}
         isLocalPolygonTest={Boolean(adventureMission.isLocalDevTest)}
@@ -2899,7 +2934,7 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
                 <div className="font-mono-num text-sm font-extrabold text-amber-300">+{adventureOutcome.dnaLoot}</div>
               </div>
               <div className="rounded-xl border border-white/10 bg-white/5 px-2.5 py-2">
-                <div className="text-[10px] text-slate-400">Кредиты</div>
+                <div className="text-[10px] text-slate-400">Деньги</div>
                 <div className="font-mono-num text-sm font-extrabold text-emerald-300">
                   +{adventureOutcome.creditsLoot}
                 </div>
@@ -2958,6 +2993,26 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
                   Отправить квитанцию в Космос (#result=)
                 </button>
               )}
+            </div>
+          </div>
+        </div>
+      )}
+      {/* BRIEF 1.2s DEFEAT EVACUATION OVERLAY (SPACE LAUNCHES ONLY) */}
+      {defeatEvacNotice && (
+        <div
+          data-testid="space-defeat-evac-overlay"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#090408]/84 p-4 text-rose-50 pointer-events-none"
+        >
+          <div className="w-full max-w-sm rounded-2xl border border-rose-400/60 bg-[#1a0a10]/96 px-6 py-5 text-center shadow-2xl space-y-2">
+            <div className="text-[11px] font-extrabold uppercase tracking-wider text-rose-300">
+              Экстренная телепортация
+            </div>
+            <div className="text-lg font-display font-extrabold text-white">
+              Вы погибли — эвакуация на орбиту…
+            </div>
+            <div className="text-xs text-rose-200/90">
+              Ресурсы потеряны · Получен опыт:{' '}
+              <span className="font-mono-num font-bold text-sky-300">+{defeatEvacNotice.xpGained} XP</span>
             </div>
           </div>
         </div>

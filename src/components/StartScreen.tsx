@@ -22,6 +22,10 @@ import {
 import { ADVENTURE_BIOME_CONFIGS, ADVENTURE_QUEST_META } from '../core/adventureMode';
 import { CreatureSaveData } from '../core/dnaContract';
 import {
+  attachFullscreenController,
+  toggleFullscreenManually,
+} from '../core/fullscreenController';
+import {
   GRAPHICS_PRESETS,
   GraphicsSettings,
   applyGraphicsPreset,
@@ -103,9 +107,10 @@ export const StartScreen: React.FC<StartScreenProps> = ({
   }, []);
 
   useEffect(() => {
-    const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
-    document.addEventListener('fullscreenchange', onFsChange);
-    return () => document.removeEventListener('fullscreenchange', onFsChange);
+    return attachFullscreenController({
+      autoEnterOnFirstGesture: true,
+      onFullscreenChange: (active) => setIsFullscreen(active),
+    });
   }, []);
 
   // Lightweight 3D orbital hero showcase pad (no backdrop-blur over WebGL, software-GL safe)
@@ -227,11 +232,7 @@ export const StartScreen: React.FC<StartScreenProps> = ({
   };
 
   const handleToggleFullscreen = () => {
-    if (document.fullscreenElement) {
-      document.exitFullscreen().catch(() => {});
-    } else {
-      document.documentElement.requestFullscreen?.().catch(() => {});
-    }
+    void toggleFullscreenManually();
   };
 
   const handleSelectPlanet = (planet: AdventurePlanetDefinition) => {
@@ -586,7 +587,7 @@ export const StartScreen: React.FC<StartScreenProps> = ({
                     <span className="text-base" aria-hidden="true">🍖</span>
                     <div>
                       <div className="text-xs font-bold text-emerald-100">
-                        Полевой паёк героя [H]
+                        Полевой паёк героя [C]
                       </div>
                       <div className="text-[11px] text-teal-200/75">
                         Постепенное лечение только героя (+48% HP за 5с)

@@ -168,12 +168,14 @@ export function computeSafariWaveBonusLoot(
   state: SafariWaveState,
   difficulty: number
 ): { bonusDna: number; bonusCredits: number } {
-  const diffMult = 1 + (Math.max(1, difficulty) - 1) * 0.25;
-  const bonusDna = Math.round(
-    (state.wavesSurvived * 28 + state.elitesKilled * 55 + state.totalWaveKills * 8) * diffMult
+  const diffMult = 1 + (Math.max(1, Math.min(5, difficulty)) - 1) * 0.2;
+  const bonusDna = Math.min(
+    65,
+    Math.round((state.wavesSurvived * 8 + state.elitesKilled * 16 + state.totalWaveKills * 2) * diffMult)
   );
-  const bonusCredits = Math.round(
-    (state.wavesSurvived * 85 + state.elitesKilled * 165 + state.totalWaveKills * 22) * diffMult
+  const bonusCredits = Math.min(
+    160,
+    Math.round((state.wavesSurvived * 24 + state.elitesKilled * 45 + state.totalWaveKills * 6) * diffMult)
   );
   return { bonusDna, bonusCredits };
 }

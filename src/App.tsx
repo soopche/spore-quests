@@ -222,14 +222,16 @@ export function App() {
   }
 
   if (screen === 'adventure' && adventure) {
+    const isSpaceLaunch = !adventure.mission.isLocalDevTest;
     const localClears = getPlanetClearCount(questProgress, adventure.planet.id);
     const spaceClears =
       typeof adventure.mission.clearCount === 'number' && Number.isFinite(adventure.mission.clearCount)
         ? Math.max(0, Math.round(adventure.mission.clearCount))
         : 0;
-    const effectiveClearCount = Math.max(localClears, spaceClears);
-    const effectiveRationLevel: 1 | 2 | 3 =
-      adventure.mission.rationLevel ?? questProgress.rationLevel;
+    const effectiveClearCount = isSpaceLaunch ? spaceClears : Math.max(localClears, spaceClears);
+    const effectiveRationLevel: 1 | 2 | 3 = isSpaceLaunch
+      ? (adventure.mission.foodCharges ?? adventure.mission.rationLevel ?? 1)
+      : (adventure.mission.foodCharges ?? adventure.mission.rationLevel ?? questProgress.rationLevel);
 
     return (
       <WorldScene

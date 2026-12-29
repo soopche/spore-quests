@@ -19,6 +19,14 @@ import {
 import { encodeBase64UrlUtf8 } from '../core/dnaContract';
 import { parseSpaceMissionPayload } from '../core/spaceBridge';
 import { buildAdventureResultPayload } from '../core/adventureMode';
+import {
+  ESC_HOLD_DURATION_MS,
+  beginEscHold,
+  createEscHoldState,
+  isNativeF11FullscreenFromMetrics,
+  releaseEscHold,
+  stepEscHold,
+} from '../core/fullscreenController';
 
 test('spaceBridge parses rationLevel (1..3) & clearCount from #mission= and echoes cleanly in #result=', () => {
   const payloadObj = {
@@ -354,3 +362,179 @@ test('swimming ally cleanly boosts/flies out of water onto dry island when playe
   assert.equal(res.triggeredReason, 'water_exit');
   assert.ok(res.desiredY > waterLevel + 1.8, `Expected desiredY above shore, got ${res.desiredY}`);
 });
+
+test('spaceBridge prioritizes foodCharges (1..3) and leaves undefined when omitted so Space defaults to 1', () => {
+  const baseMission = {
+    mode: 'adventure',
+    missionInstanceId: 'mis_food_01',
+    planetId: 'p07_abyss_reef',
+    planetName: 'Абиссаль',
+    planetTemplateId: 'p07_abyss_reef',
+    seed: 777,
+    biome: 'ice',
+    gravity: 1.0,
+    skyColor: '#0e3c4c',
+    questType: 'puzzle_ruins',
+    difficulty: 3,
+    hero: {
+      species: 'Амфибия',
+      diet: 'omnivore',
+      heroLevel: 8,
+      stats: { physique: 14, agility: 14, health: 14, stamina: 14, intellect: 12, leadership: 12 },
+      heroPartsSnapshot: [],
+    },
+    squad: [],
+  };
+
+  // Explicit foodCharges: 2 overrides any legacy alias
+  const parsed2 = parseSpaceMissionPayload(
+    encodeBase64UrlUtf8(JSON.stringify({ ...baseMission, foodCharges: 2, rationLevel: 3 }))
+  );
+  assert.ok(parsed2);
+  assert.equal(parsed2.foodCharges, 2);
+  assert.equal(parsed2.rationLevel, 2);
+
+  // Omitted foodCharges stays undefined (so App.tsx defaults Space launches strictly to 1)
+  const parsedOmitted = parseSpaceMissionPayload(encodeBase64UrlUtf8(JSON.stringify(baseMission)));
+  assert.ok(parsedOmitted);
+  assert.equal(parsedOmitted.foodCharges, undefined);
+  assert.equal(parsedOmitted.rationLevel, undefined);
+});
+
+test('nerfed victory rewards stay within 180-650 Money and 60-240 DNA across difficulties 1..5', () => {
+  const makeMission = (difficulty: number, clearCount = 0) => {
+    const parsed = parseSpaceMissionPayload(
+      encodeBase64UrlUtf8(
+        JSON.stringify({
+          mode: 'adventure',
+          missionInstanceId: `mis_rew_${difficulty}`,
+          planetId: 'p01_lava_labyrinth',
+          planetName: 'Пирокс IX',
+          seed: 101 + difficulty,
+          biome: 'volcanic',
+          gravity: 1.1,
+          skyColor: '#4c1d18',
+          questType: 'labyrinth',
+          difficulty,
+          clearCount,
+          hero: {
+            species: 'Исследователь',
+            diet: 'omnivore',
+            heroLevel: 10,
+            stats: { physique: 15, agility: 15, health: 15, stamina: 15, intellect: 12, leadership: 12 },
+            heroPartsSnapshot: [],
+          },
+          squad: [],
+        })
+      )
+    );
+    assert.ok(parsed);
+    return parsed;
+  };
+
+  // Diff 1 modest victory
+  const resD1 = buildAdventureResultPayload({
+    mission: makeMission(1, 0),
+    status: 'victory',
+    kills: 5,
+    objectiveCompleted: true,
+    relics: ['Ядро'],
+    capturedCreatures: [],
+    planetConquered: false,
+    survivingSquad: [],
+    bossDefeated: false,
+    rewardMultiplier: 1.0,
+  });
+  assert.ok(resD1.creditsLoot >= 180 && resD1.creditsLoot <= 320, `Diff 1 credits ${resD1.creditsLoot}`);
+  assert.ok(resD1.dnaLoot >= 60 && resD1.dnaLoot <= 130, `Diff 1 dna ${resD1.dnaLoot}`);
+
+  // Diff 5 full clear + boss + hardcore planet + bonus loot must cap cleanly <= 650 money / <= 240 DNA
+  const resD5 = buildAdventureResultPayload({
+    mission: makeMission(5, 4),
+    status: 'victory',
+    kills: 20,
+    objectiveCompleted: true,
+    relics: ['Реликвия 1', 'Реликвия 2'],
+    capturedCreatures: ['Образец 1'],
+    planetConquered: true,
+    survivingSquad: [],
+    bossDefeated: true,
+    rewardMultiplier: 2.0,
+    bonusDnaLoot: 45,
+    bonusCreditsLoot: 120,
+  });
+  assert.ok(resD5.creditsLoot >= 450 && resD5.creditsLoot <= 650, `Diff 5 credits ${resD5.creditsLoot}`);
+  assert.ok(resD5.dnaLoot >= 150 && resD5.dnaLoot <= 240, `Diff 5 dna ${resD5.dnaLoot}`);
+
+  // Defeat always yields 0 Money & 0 DNA
+  const resDefeat = buildAdventureResultPayload({
+    mission: makeMission(5, 2),
+    status: 'defeat',
+    kills: 12,
+    objectiveCompleted: false,
+    relics: ['Реликвия'],
+    capturedCreatures: ['Образец'],
+    planetConquered: true,
+    survivingSquad: [],
+    bossDefeated: true,
+    rewardMultiplier: 2.0,
+    bonusDnaLoot: 50,
+    bonusCreditsLoot: 120,
+  });
+  assert.equal(resDefeat.creditsLoot, 0);
+  assert.equal(resDefeat.dnaLoot, 0);
+  assert.ok(resDefeat.xpGained > 0);
+});
+
+test('fullscreenController detects native F11 and separates short Esc pause from 1.0s held Esc exit', () => {
+  // Native F11 detection
+  assert.equal(
+    isNativeF11FullscreenFromMetrics({
+      innerWidth: 1920,
+      innerHeight: 1080,
+      screenWidth: 1920,
+      screenHeight: 1080,
+      hasDomFullscreen: false,
+    }),
+    true
+  );
+  assert.equal(
+    isNativeF11FullscreenFromMetrics({
+      innerWidth: 1920,
+      innerHeight: 1080,
+      screenWidth: 1920,
+      screenHeight: 1080,
+      hasDomFullscreen: true,
+    }),
+    false
+  );
+  assert.equal(
+    isNativeF11FullscreenFromMetrics({
+      innerWidth: 1440,
+      innerHeight: 900,
+      screenWidth: 1920,
+      screenHeight: 1080,
+      hasDomFullscreen: false,
+    }),
+    false
+  );
+
+  // Short Esc tap (< 1.0s) -> toggles pause, does NOT exit fullscreen
+  let st = createEscHoldState();
+  st = beginEscHold(st, 1000);
+  const mid = stepEscHold(st, 1450, ESC_HOLD_DURATION_MS);
+  assert.equal(mid.shouldExitFullscreen, false);
+  assert.ok(mid.state.progress > 0.4 && mid.state.progress < 0.5);
+  const relShort = releaseEscHold(mid.state);
+  assert.equal(relShort.shouldTogglePause, true);
+  assert.equal(relShort.state.isHolding, false);
+
+  // Held Esc >= 1.0s -> triggers fullscreen exit, subsequent keyup does NOT toggle pause
+  let st2 = beginEscHold(createEscHoldState(), 2000);
+  const done = stepEscHold(st2, 3020, ESC_HOLD_DURATION_MS);
+  assert.equal(done.shouldExitFullscreen, true);
+  assert.equal(done.state.triggeredExit, true);
+  const relLong = releaseEscHold(done.state);
+  assert.equal(relLong.shouldTogglePause, false);
+});
+

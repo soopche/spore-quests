@@ -3060,6 +3060,22 @@ export function createAdventureWorldLayer(
           isMiniBoss: true,
         });
       }
+      for (const mb of managedBosses) {
+        if (!mb.awakened || !mb.runtime.alive || mb.vanishTimer > 0) continue;
+        if (mb.runtime.hp >= mb.runtime.maxHp) continue;
+        const d = Math.hypot(mb.runtime.x - playerPos.x, mb.runtime.z - playerPos.z);
+        if (d > maxRange + 14) continue;
+        out.push({
+          id: mb.slotId,
+          name: mb.runtime.name,
+          hp: Math.max(0, Math.round(mb.runtime.hp)),
+          maxHp: Math.max(1, Math.round(mb.runtime.maxHp)),
+          x: mb.runtime.x,
+          y: mb.runtime.y + 3.4 * mb.baseScale,
+          z: mb.runtime.z,
+          isMiniBoss: true,
+        });
+      }
       return out;
     },
 
@@ -4730,8 +4746,8 @@ export function createAdventureWorldLayer(
         capturedCreatures,
         planetConquered,
         survivingSquad,
-        bonusDnaLoot: waveBonus.bonusDna + randomMiniBossKills * 45,
-        bonusCreditsLoot: waveBonus.bonusCredits + randomMiniBossKills * 140,
+        bonusDnaLoot: waveBonus.bonusDna + randomMiniBossKills * 15,
+        bonusCreditsLoot: waveBonus.bonusCredits + randomMiniBossKills * 40,
         bossDefeated: bossDefeatedFlag,
         rewardMultiplier: planet.rewardMultiplier ?? 1,
       });

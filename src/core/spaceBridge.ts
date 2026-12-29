@@ -64,7 +64,9 @@ export interface SpaceToAdventureMission {
   isHost?: boolean;
   playerName?: string;
   isLocalDevTest?: boolean;
-  /** Optional hero healing ration upgrade level (1..3 charges per mission) passed from Space (Stage 3). */
+  /** Optional hero healing food charges (1..3 per mission) passed from Space (Stage 3). */
+  foodCharges?: 1 | 2 | 3;
+  /** Legacy alias for foodCharges (1..3 charges per mission) passed from Space (Stage 3). */
   rationLevel?: 1 | 2 | 3;
   /** Optional number of prior clears of this planet passed from Space (Stage 3) to spawn +2..8 replay enemies. */
   clearCount?: number;
@@ -257,21 +259,23 @@ export function parseSpaceMissionPayload(encoded: string): SpaceToAdventureMissi
       ? cleanText(obj.planetTemplateId, '', 48)
       : undefined;
 
-  const rawRation =
+  const rawFoodCharges =
+    obj.foodCharges ??
+    heroObj.foodCharges ??
     obj.rationLevel ??
     obj.foodLevel ??
     obj.healingFoodLevel ??
     obj.healingRations ??
     heroObj.rationLevel ??
     heroObj.foodLevel;
-  const parsedRationNum =
-    typeof rawRation === 'number'
-      ? rawRation
-      : typeof rawRation === 'string' && rawRation.trim() !== ''
-        ? Number(rawRation)
+  const parsedFoodNum =
+    typeof rawFoodCharges === 'number'
+      ? rawFoodCharges
+      : typeof rawFoodCharges === 'string' && rawFoodCharges.trim() !== ''
+        ? Number(rawFoodCharges)
         : NaN;
-  const rationLevel: 1 | 2 | 3 | undefined = Number.isFinite(parsedRationNum)
-    ? (Math.max(1, Math.min(3, Math.round(parsedRationNum))) as 1 | 2 | 3)
+  const foodCharges: 1 | 2 | 3 | undefined = Number.isFinite(parsedFoodNum)
+    ? (Math.max(1, Math.min(3, Math.round(parsedFoodNum))) as 1 | 2 | 3)
     : undefined;
 
   const rawClear =
@@ -318,7 +322,7 @@ export function parseSpaceMissionPayload(encoded: string): SpaceToAdventureMissi
         ? cleanText(obj.playerName, 'Игрок', 26)
         : undefined,
     isLocalDevTest: Boolean(obj.isLocalDevTest),
-    ...(rationLevel !== undefined ? { rationLevel } : {}),
+    ...(foodCharges !== undefined ? { foodCharges, rationLevel: foodCharges } : {}),
     ...(clearCount !== undefined ? { clearCount } : {}),
   };
 }
