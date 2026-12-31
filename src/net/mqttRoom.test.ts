@@ -8,6 +8,7 @@ import {
   buildMqttTopic,
   electMqttHostId,
   normalizePlanetKey,
+  parsePlayerStateMessage,
   parseWorldEventMessage,
   parseWorldSnapshotMessage,
 } from './mqttRoom';
@@ -226,3 +227,130 @@ test('computeCoopPolygonSeed produces identical deterministic seeds for same pla
   assert.notEqual(s1, sOtherPlanet);
   assert.ok(s1 >= 10000 && s1 <= 999999);
 });
+
+test('Part 2 protocol parses downed state, seal_valve, player_hit, enemy_projectile, and extended world/snapshot', () => {
+  const pState = parsePlayerStateMessage(
+    JSON.stringify({
+      playerId: 'p2',
+      name: 'Напарник',
+      x: 5,
+      y: 1.2,
+      z: -3,
+      rotY: 0.7,
+      hp: 0,
+      maxHp: 220,
+      era: 2,
+      mode: 'walk',
+      anim: 'idle',
+      downed: true,
+      ts: 1700000002000,
+    })
+  );
+  assert.ok(pState);
+  assert.equal(pState.downed, true);
+
+  const sealValve = parseWorldEventMessage(
+    JSON.stringify({ type: 'objective_action', fromId: 'p2', action: 'seal_valve', targetId: 'valve_1' })
+  );
+  assert.ok(sealValve && sealValve.type === 'objective_action');
+  assert.equal(sealValve.action, 'seal_valve');
+
+  const pHit = parseWorldEventMessage(
+    JSON.stringify({
+      type: 'player_hit',
+      fromId: 'p1',
+      targetPlayerId: 'p2',
+      damage: 34,
+      attackKind: 'melee',
+      stunSec: 1.1,
+      poisonSec: 4,
+    })
+  );
+  assert.ok(pHit && pHit.type === 'player_hit');
+  assert.equal(pHit.targetPlayerId, 'p2');
+  assert.equal(pHit.damage, 34);
+  assert.equal(pHit.stunSec, 1.1);
+  assert.equal(pHit.poisonSec, 4);
+
+  const eProj = parseWorldEventMessage(
+    JSON.stringify({
+      type: 'enemy_projectile',
+      fromId: 'p1',
+      ox: 1,
+      oy: 2,
+      oz: 3,
+      vx: 10,
+      vy: 0,
+      vz: -5,
+      damage: 25,
+      gravity: 0,
+    })
+  );
+  assert.ok(eProj && eProj.type === 'enemy_projectile');
+  assert.equal(eProj.damage, 25);
+
+  const snap = parseWorldSnapshotMessage(
+    JSON.stringify({
+      hostId: 'p1',
+      planetKey: 'p08_magma_caldera',
+      seq: 22,
+      ts: 1700000003000,
+      objectiveCompleted: false,
+      kills: 4,
+      relics: [],
+      capturedCreatures: [],
+      planetConquered: false,
+      lavaElapsedSec: 47.5,
+      relicUnlocked: true,
+      bossesAwakened: true,
+      colosseumWave: 2,
+      safariWaveNumber: 3,
+      safariNextWaveSec: 14,
+      safariTargets: [
+        { id: 'saf_1', x: 8, y: 0.5, z: -4, rotY: 1.1, hp: 60, maxHp: 120, captured: false },
+      ],
+      enemies: [
+        {
+          id: 'e_dyn_1',
+          x: 2,
+          y: 0,
+          z: 6,
+          rotY: 0.5,
+          hp: 145,
+          maxHp: 145,
+          alive: true,
+          name: 'Магмовый Страж',
+          scale: 1.25,
+          visualKind: 'golem',
+          isElite: true,
+        },
+      ],
+      bosses: [
+        {
+          slotId: '__adv_boss__',
+          x: 0,
+          y: 1,
+          z: -20,
+          rotY: 0,
+          hp: 1200,
+          maxHp: 1450,
+          phase: 2,
+          awakened: true,
+          alive: true,
+          enraged: true,
+          shieldActive: false,
+          vanish: false,
+        },
+      ],
+    })
+  );
+  assert.ok(snap);
+  assert.equal(snap.lavaElapsedSec, 47.5);
+  assert.equal(snap.relicUnlocked, true);
+  assert.equal(snap.bossesAwakened, true);
+  assert.equal(snap.colosseumWave, 2);
+  assert.equal(snap.safariTargets?.length, 1);
+  assert.equal(snap.enemies?.[0].visualKind, 'golem');
+  assert.equal(snap.bosses?.[0].enraged, true);
+});
+

@@ -88,6 +88,7 @@ export interface MqttPlayerState {
   era: EraIndex;
   mode: MqttMoveMode;
   anim: MqttAnimMode;
+  downed?: boolean;
   squad?: MqttSquadUnitState[];
   ts: number;
 }
@@ -112,6 +113,7 @@ export type MqttObjectiveActionKind =
   | 'collect_key'
   | 'activate_plate'
   | 'activate_altar'
+  | 'seal_valve'
   | 'activate_ring'
   | 'capture_safari'
   | 'collect_relic'
@@ -197,6 +199,29 @@ export type MqttWorldEvent =
       ts?: number;
     }
   | {
+      type: 'player_hit';
+      fromId: string;
+      targetPlayerId: string;
+      damage: number;
+      attackKind?: 'melee' | 'ranged';
+      stunSec?: number;
+      poisonSec?: number;
+      ts?: number;
+    }
+  | {
+      type: 'enemy_projectile';
+      fromId: string;
+      ox: number;
+      oy: number;
+      oz: number;
+      vx: number;
+      vy: number;
+      vz: number;
+      damage: number;
+      gravity: number;
+      ts?: number;
+    }
+  | {
       type: 'quest_outcome';
       fromId: string;
       status: 'victory' | 'defeat';
@@ -215,6 +240,14 @@ export interface MqttWorldEnemySnapshot {
   hp: number;
   maxHp: number;
   alive: boolean;
+  name?: string;
+  scale?: number;
+  visualKind?: string;
+  isRanged?: boolean;
+  isFlying?: boolean;
+  isAquatic?: boolean;
+  isHealer?: boolean;
+  isElite?: boolean;
 }
 
 export interface MqttWorldBossSnapshot {
@@ -228,6 +261,9 @@ export interface MqttWorldBossSnapshot {
   phase: number;
   alive: boolean;
   awakened: boolean;
+  enraged?: boolean;
+  shieldActive?: boolean;
+  vanish?: boolean;
 }
 
 export interface MqttWorldStructureSnapshot {
@@ -236,6 +272,17 @@ export interface MqttWorldStructureSnapshot {
   hp: number;
   maxHp: number;
   destroyed: boolean;
+}
+
+export interface MqttWorldSafariTargetSnapshot {
+  id: string;
+  x: number;
+  z: number;
+  rotY: number;
+  hp: number;
+  maxHp: number;
+  dazed: boolean;
+  captured: boolean;
 }
 
 export interface MqttWorldSnapshot {
@@ -249,6 +296,13 @@ export interface MqttWorldSnapshot {
   capturedCreatures: string[];
   planetConquered: boolean;
   activatedIds?: string[];
+  lavaElapsedSec?: number;
+  relicUnlocked?: boolean;
+  bossesAwakened?: boolean;
+  colosseumWave?: number;
+  safariWaveNumber?: number;
+  safariNextWaveSec?: number;
+  safariTargets?: MqttWorldSafariTargetSnapshot[];
   enemies?: MqttWorldEnemySnapshot[];
   bosses?: MqttWorldBossSnapshot[];
   structures?: MqttWorldStructureSnapshot[];
@@ -576,6 +630,7 @@ export function parsePlayerStateMessage(raw: string): MqttPlayerState | null {
       era: Math.max(0, Math.min(6, Math.round(Number(obj.era) || 6))) as EraIndex,
       mode,
       anim,
+      ...(obj.downed ? { downed: true } : {}),
       squad: squad.length > 0 ? squad : undefined,
       ts: typeof obj.ts === 'number' && Number.isFinite(obj.ts) ? obj.ts : Date.now(),
     };
@@ -588,6 +643,7 @@ const VALID_OBJECTIVE_ACTIONS = new Set<MqttObjectiveActionKind>([
   'collect_key',
   'activate_plate',
   'activate_altar',
+  'seal_valve',
   'activate_ring',
   'capture_safari',
   'collect_relic',
@@ -731,6 +787,36 @@ export function parseWorldEventMessage(raw: string): MqttWorldEvent | null {
             : {}),
           ts,
         };
+      case 'player_hit':
+        if (typeof obj.targetPlayerId !== 'string' || !obj.targetPlayerId.trim()) return null;
+        return {
+          type: 'player_hit',
+          fromId,
+          targetPlayerId: obj.targetPlayerId.slice(0, 36),
+          damage: Math.max(1, Math.min(5000, Math.round(Number(obj.damage) || 0))),
+          attackKind: obj.attackKind === 'ranged' ? 'ranged' : 'melee',
+          ...(typeof obj.stunSec === 'number' && Number.isFinite(obj.stunSec) && obj.stunSec > 0
+            ? { stunSec: Math.min(6, obj.stunSec) }
+            : {}),
+          ...(typeof obj.poisonSec === 'number' && Number.isFinite(obj.poisonSec) && obj.poisonSec > 0
+            ? { poisonSec: Math.min(12, obj.poisonSec) }
+            : {}),
+          ts,
+        };
+      case 'enemy_projectile':
+        return {
+          type: 'enemy_projectile',
+          fromId,
+          ox: clampWorldCoord(obj.ox, 0),
+          oy: typeof obj.oy === 'number' && Number.isFinite(obj.oy) ? Math.max(-40, Math.min(120, obj.oy)) : 0,
+          oz: clampWorldCoord(obj.oz, 0),
+          vx: typeof obj.vx === 'number' && Number.isFinite(obj.vx) ? Math.max(-160, Math.min(160, obj.vx)) : 0,
+          vy: typeof obj.vy === 'number' && Number.isFinite(obj.vy) ? Math.max(-160, Math.min(160, obj.vy)) : 0,
+          vz: typeof obj.vz === 'number' && Number.isFinite(obj.vz) ? Math.max(-160, Math.min(160, obj.vz)) : 0,
+          damage: Math.max(1, Math.min(5000, Math.round(Number(obj.damage) || 12))),
+          gravity: typeof obj.gravity === 'number' && Number.isFinite(obj.gravity) ? Math.max(0, Math.min(60, obj.gravity)) : 4.5,
+          ts,
+        };
       case 'quest_outcome':
         if (obj.status !== 'victory' && obj.status !== 'defeat') return null;
         return {
@@ -759,7 +845,7 @@ export function parseWorldSnapshotMessage(raw: string): MqttWorldSnapshot | null
     const ts = typeof obj.ts === 'number' && Number.isFinite(obj.ts) ? obj.ts : Date.now();
     const enemies: MqttWorldEnemySnapshot[] | undefined = Array.isArray(obj.enemies)
       ? obj.enemies
-          .slice(0, 48)
+          .slice(0, 64)
           .filter((e): e is Record<string, unknown> => Boolean(e && typeof e === 'object'))
           .map((e, idx) => ({
             id: typeof e.id === 'string' ? e.id.slice(0, 48) : `e_${idx}`,
@@ -770,6 +856,14 @@ export function parseWorldSnapshotMessage(raw: string): MqttWorldSnapshot | null
             hp: Math.max(0, Math.min(50000, Math.round(Number(e.hp) || 0))),
             maxHp: Math.max(1, Math.min(50000, Math.round(Number(e.maxHp) || 100))),
             alive: Boolean(e.alive),
+            ...(typeof e.name === 'string' && e.name.trim() ? { name: e.name.replace(/[<>]/g, '').trim().slice(0, 36) } : {}),
+            ...(typeof e.scale === 'number' && Number.isFinite(e.scale) ? { scale: Math.max(0.4, Math.min(3.2, e.scale)) } : {}),
+            ...(typeof e.visualKind === 'string' && e.visualKind.trim() ? { visualKind: e.visualKind.slice(0, 24) } : {}),
+            ...(e.isRanged ? { isRanged: true } : {}),
+            ...(e.isFlying ? { isFlying: true } : {}),
+            ...(e.isAquatic ? { isAquatic: true } : {}),
+            ...(e.isHealer ? { isHealer: true } : {}),
+            ...(e.isElite ? { isElite: true } : {}),
           }))
       : undefined;
     const bosses: MqttWorldBossSnapshot[] | undefined = Array.isArray(obj.bosses)
@@ -787,11 +881,14 @@ export function parseWorldSnapshotMessage(raw: string): MqttWorldSnapshot | null
             phase: Math.max(1, Math.min(3, Math.round(Number(b.phase) || 1))),
             alive: Boolean(b.alive),
             awakened: Boolean(b.awakened),
+            ...(b.enraged ? { enraged: true } : {}),
+            ...(b.shieldActive ? { shieldActive: true } : {}),
+            ...(b.vanish ? { vanish: true } : {}),
           }))
       : undefined;
     const structures: MqttWorldStructureSnapshot[] | undefined = Array.isArray(obj.structures)
       ? obj.structures
-          .slice(0, 32)
+          .slice(0, 48)
           .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object'))
           .map((s, idx) => ({
             id: typeof s.id === 'string' ? s.id.slice(0, 48) : `st_${idx}`,
@@ -802,6 +899,21 @@ export function parseWorldSnapshotMessage(raw: string): MqttWorldSnapshot | null
             hp: Math.max(0, Math.min(50000, Math.round(Number(s.hp) || 0))),
             maxHp: Math.max(1, Math.min(50000, Math.round(Number(s.maxHp) || 100))),
             destroyed: Boolean(s.destroyed),
+          }))
+      : undefined;
+    const safariTargets: MqttWorldSafariTargetSnapshot[] | undefined = Array.isArray(obj.safariTargets)
+      ? obj.safariTargets
+          .slice(0, 12)
+          .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object'))
+          .map((s, idx) => ({
+            id: typeof s.id === 'string' ? s.id.slice(0, 48) : `sf_${idx}`,
+            x: clampWorldCoord(s.x, 0),
+            z: clampWorldCoord(s.z, 0),
+            rotY: typeof s.rotY === 'number' && Number.isFinite(s.rotY) ? s.rotY : 0,
+            hp: Math.max(0, Math.min(50000, Math.round(Number(s.hp) || 0))),
+            maxHp: Math.max(1, Math.min(50000, Math.round(Number(s.maxHp) || 100))),
+            dazed: Boolean(s.dazed),
+            captured: Boolean(s.captured),
           }))
       : undefined;
 
@@ -816,8 +928,23 @@ export function parseWorldSnapshotMessage(raw: string): MqttWorldSnapshot | null
       capturedCreatures: cleanShortStringList(obj.capturedCreatures, 12, 48),
       planetConquered: Boolean(obj.planetConquered),
       ...(Array.isArray(obj.activatedIds)
-        ? { activatedIds: cleanShortStringList(obj.activatedIds, 32, 48) }
+        ? { activatedIds: cleanShortStringList(obj.activatedIds, 64, 48) }
         : {}),
+      ...(typeof obj.lavaElapsedSec === 'number' && Number.isFinite(obj.lavaElapsedSec)
+        ? { lavaElapsedSec: Math.max(0, Math.min(36000, obj.lavaElapsedSec)) }
+        : {}),
+      ...(typeof obj.relicUnlocked === 'boolean' ? { relicUnlocked: obj.relicUnlocked } : {}),
+      ...(typeof obj.bossesAwakened === 'boolean' ? { bossesAwakened: obj.bossesAwakened } : {}),
+      ...(typeof obj.colosseumWave === 'number' && Number.isFinite(obj.colosseumWave)
+        ? { colosseumWave: Math.max(0, Math.min(10, Math.round(obj.colosseumWave))) }
+        : {}),
+      ...(typeof obj.safariWaveNumber === 'number' && Number.isFinite(obj.safariWaveNumber)
+        ? { safariWaveNumber: Math.max(0, Math.min(50, Math.round(obj.safariWaveNumber))) }
+        : {}),
+      ...(typeof obj.safariNextWaveSec === 'number' && Number.isFinite(obj.safariNextWaveSec)
+        ? { safariNextWaveSec: Math.max(0, Math.min(120, obj.safariNextWaveSec)) }
+        : {}),
+      ...(safariTargets ? { safariTargets } : {}),
       ...(enemies ? { enemies } : {}),
       ...(bosses ? { bosses } : {}),
       ...(structures ? { structures } : {}),

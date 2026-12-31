@@ -63,6 +63,21 @@ import {
 import { BossDefinition } from '../core/bossSystem';
 import { buildAdventureResultPayload, createDeterministicRng } from '../core/adventureMode';
 import {
+  CoopCombatTarget,
+  computeCoopHpMultiplier,
+  pickNearestAliveCombatTarget,
+  rescaleCoopHealth,
+} from '../net/coopGameplay';
+import type {
+  MqttObjectiveActionKind,
+  MqttWorldBossSnapshot,
+  MqttWorldEnemySnapshot,
+  MqttWorldEvent,
+  MqttWorldSafariTargetSnapshot,
+  MqttWorldSnapshot,
+  MqttWorldStructureSnapshot,
+} from '../net/mqttRoom';
+import {
   AdventureResultStatus,
   AdventureToSpaceResult,
   SpaceToAdventureMission,
@@ -200,6 +215,44 @@ export interface AdventureLayerCallbacks {
   onPullPlayer?: (pullX: number, pullZ: number) => void;
   onPoisonPlayer?: (durationSec: number, dps: number) => void;
   onMiniBossKilled?: () => void;
+  onCoopHostileHit?: (hit: {
+    kind: 'enemy' | 'boss' | 'wall' | 'gate' | 'turret' | 'generator' | 'safari';
+    id: string;
+    damage: number;
+    hitKind: 'melee' | 'ranged';
+  }) => void;
+  onCoopObjectiveAction?: (action: MqttObjectiveActionKind, targetId: string) => void;
+  onCoopDamageRemotePlayer?: (
+    playerId: string,
+    damage: number,
+    attackKind: 'melee' | 'ranged',
+    stunSec?: number,
+    poisonSec?: number
+  ) => void;
+  onCoopEnemyProjectile?: (origin: THREE.Vector3, vel: THREE.Vector3, damage: number) => void;
+  onObjectiveCompleted?: (summary: {
+    relics: string[];
+    capturedCreatures: string[];
+    planetConquered: boolean;
+  }) => void;
+}
+
+export interface CoopRemotePlayerTarget {
+  playerId: string;
+  x: number;
+  y: number;
+  z: number;
+  rotY: number;
+  alive: boolean;
+  downed: boolean;
+}
+
+export interface CoopRoleState {
+  enabled: boolean;
+  isHost: boolean;
+  playerCount: number;
+  localDowned: boolean;
+  remotePlayers: CoopRemotePlayerTarget[];
 }
 
 interface WallRuntime {
@@ -251,12 +304,17 @@ interface EnemyRuntime {
   yaw: number;
   hp: number;
   maxHp: number;
+  baseMaxHp: number;
   damage: number;
   speed: number;
   attackCd: number;
   alive: boolean;
   hitFlash: number;
   scale: number;
+  netX?: number;
+  netY?: number;
+  netZ?: number;
+  netYaw?: number;
   mesh: THREE.Group;
   updateAnim: (elapsed: number, speed: number, attackProgress: number) => void;
   dispose: () => void;
@@ -275,6 +333,9 @@ interface SafariRuntime {
   captured: boolean;
   wanderAngle: number;
   wanderTimer: number;
+  netX?: number;
+  netZ?: number;
+  netYaw?: number;
   mesh: THREE.Group;
   ringMesh: THREE.Mesh;
   dispose: () => void;
@@ -436,6 +497,25 @@ export interface AdventureWorldLayer {
   ) => void;
   getHudSnapshot: (playerPos: THREE.Vector3, playerYaw: number) => AdventureHudSnapshot;
   isObjectiveCompleted: () => boolean;
+  setCoopRole: (role: CoopRoleState) => void;
+  exportWorldSnapshot: (
+    seq: number
+  ) => Omit<MqttWorldSnapshot, 'hostId' | 'planetKey' | 'ts'>;
+  applyWorldSnapshot: (snap: MqttWorldSnapshot) => void;
+  applyRemoteHitEvent: (
+    ev: Extract<MqttWorldEvent, { type: 'enemy_hit' | 'boss_hit' | 'structure_hit' }>
+  ) => boolean;
+  applyRemoteObjectiveAction: (
+    action: MqttObjectiveActionKind,
+    targetId: string,
+    actorPos?: { x: number; z: number }
+  ) => boolean;
+  applySharedOutcome: (outcome: {
+    status: 'victory' | 'defeat';
+    relics: string[];
+    capturedCreatures: string[];
+    planetConquered: boolean;
+  }) => void;
   buildResultPayload: (
     status: AdventureResultStatus,
     survivingSquad: Stage2SquadExportItem[]
@@ -1456,6 +1536,7 @@ export function createAdventureWorldLayer(
     rig: BossRig;
     shieldDome: THREE.Mesh;
     baseScale: number;
+    baseMaxHp: number;
     awakened: boolean;
     enrage: TwinEnrageModifiers;
     vanishTimer: number;
@@ -1463,10 +1544,37 @@ export function createAdventureWorldLayer(
     whirlpoolCd: number;
     whirlpoolActiveTimer: number;
     archonDiveCd: number;
+    netX?: number;
+    netY?: number;
+    netZ?: number;
+    netYaw?: number;
   }
 
   const managedBosses: ManagedBossEntry[] = [];
   let bossesAwakened = !planet.bossTriggerMode || planet.bossTriggerMode === 'immediate';
+
+  // Co-op host-authoritative state
+  let coopRole: CoopRoleState = {
+    enabled: false,
+    isHost: true,
+    playerCount: 1,
+    localDowned: false,
+    remotePlayers: [],
+  };
+  let appliedCoopPlayerCount = 1;
+  let syncedLavaElapsed: number | null = null;
+  let lastHostElapsed = 0;
+  let objectiveCompletedNotified = false;
+  let lastClientObjectiveEmitAt = 0;
+
+  const isCoopClient = () => coopRole.enabled && !coopRole.isHost;
+
+  const emitEnemyProjectile = (orig: THREE.Vector3, vel: THREE.Vector3, damage: number) => {
+    cb.fireEnemyProjectile(orig, vel, damage);
+    if (coopRole.enabled && coopRole.isHost) {
+      cb.onCoopEnemyProjectile?.(orig, vel, damage);
+    }
+  };
 
   // Shared pooled geometries/materials for Boss Telegraphs, Expanding Rings & Acid Puddles (0 per-frame GC!)
   const sharedTelegraphDiscGeo = new THREE.CircleGeometry(1, 28);
@@ -1629,6 +1737,7 @@ export function createAdventureWorldLayer(
       rig,
       shieldDome,
       baseScale: 1.0,
+      baseMaxHp: runtime.maxHp,
       awakened: bossesAwakened,
       enrage: createDefaultTwinModifiers(),
       vanishTimer: 0,
@@ -1895,8 +2004,9 @@ export function createAdventureWorldLayer(
       spawnY: spec.y,
       spawnZ: spec.z,
       yaw: 0,
-      hp: spec.hp,
-      maxHp: spec.hp,
+      hp: Math.max(1, Math.round(spec.hp * (isCoopClient() ? 1 : computeCoopHpMultiplier(appliedCoopPlayerCount)))),
+      maxHp: Math.max(1, Math.round(spec.hp * (isCoopClient() ? 1 : computeCoopHpMultiplier(appliedCoopPlayerCount)))),
+      baseMaxHp: Math.max(1, Math.round(spec.hp)),
       damage: spec.damage,
       speed: spec.speed,
       attackCd: 1.0 + rng() * 0.9,
@@ -2291,6 +2401,16 @@ export function createAdventureWorldLayer(
 
   const hasActiveShieldGenerators = () => shieldGenerators.some((g) => !g.destroyed);
 
+  const notifyObjectiveCompleted = () => {
+    if (!objectiveCompleted || objectiveCompletedNotified) return;
+    objectiveCompletedNotified = true;
+    cb.onObjectiveCompleted?.({
+      relics: [...relics],
+      capturedCreatures: [...capturedCreatures],
+      planetConquered,
+    });
+  };
+
   const checkBaseAssaultVictory = () => {
     if (planet.questType !== 'base_assault' || objectiveCompleted) return;
     const allGensDown = shieldGenerators.every((g) => g.destroyed);
@@ -2306,6 +2426,7 @@ export function createAdventureWorldLayer(
       }
       cb.showToast('Цитадель захвачена! Флаг вашего вида поднят — вернитесь к кораблю!', 4.4);
       soundEngine.play('dna');
+      notifyObjectiveCompleted();
     }
   };
 
@@ -2366,9 +2487,10 @@ export function createAdventureWorldLayer(
     return { x: rx, z: rz, collided };
   };
 
-  // Random Encounters & Replay Scaling (0..3 new enemies on 1st drop, +2..8 on cleared planet + chance of random Mini-Boss)
-  const encounterRngSeed =
-    ((mission.seed || 1337) ^ Math.floor(Date.now() / 1000) ^ ((planetClearCount + 1) * 2654435761)) >>> 0;
+  // Random Encounters & Replay Scaling (deterministic in co-op rooms so all teammates spawn the same encounter table)
+  const encounterRngSeed = mission.room
+    ? (((mission.seed || 1337) ^ ((planetClearCount + 1) * 2654435761)) >>> 0)
+    : (((mission.seed || 1337) ^ Math.floor(Date.now() / 1000) ^ ((planetClearCount + 1) * 2654435761)) >>> 0);
   const randomEncounterPlan = planPlanetRandomEncounters({
     planetId: planet.id,
     seed: encounterRngSeed,
@@ -2496,7 +2618,8 @@ export function createAdventureWorldLayer(
   const damageEnemy = (
     e: EnemyRuntime,
     dmg: number,
-    source: 'melee' | 'ranged' = 'melee'
+    source: 'melee' | 'ranged' = 'melee',
+    fromAuthoritative = false
   ): boolean => {
     if (!e.alive) return false;
     const citadelShielded = e.isCommander && hasActiveShieldGenerators();
@@ -2504,16 +2627,8 @@ export function createAdventureWorldLayer(
     if (citadelShielded) mult *= 0.6;
     else if (e.hasShield && source === 'melee') mult *= 0.72;
     const effectiveDmg = Math.max(1, Math.round(dmg * mult));
-    e.hp = Math.max(0, e.hp - effectiveDmg);
     e.hitFlash = 0.2;
     lastDamagedHostile = { id: e.id, kind: 'enemy', timer: 3.0 };
-    // Provoke mob immediately on ranged or melee damage so sniped enemies ALWAYS retaliate!
-    e.provokedTimer = 22.0;
-    for (const allyE of enemies) {
-      if (allyE.alive && allyE !== e && Math.hypot(allyE.x - e.x, allyE.z - e.z) <= 14) {
-        allyE.provokedTimer = Math.max(allyE.provokedTimer, 16.0);
-      }
-    }
     cb.spawnParticles(
       new THREE.Vector3(e.x, e.y + 1.2, e.z),
       7,
@@ -2527,6 +2642,23 @@ export function createAdventureWorldLayer(
       citadelShielded ? '#7dd3fc' : '#fde68a'
     );
     cb.onHitConfirm();
+    if (isCoopClient() && !fromAuthoritative) {
+      cb.onCoopHostileHit?.({
+        kind: 'enemy',
+        id: e.id,
+        damage: Math.max(1, Math.round(dmg)),
+        hitKind: source,
+      });
+      return true;
+    }
+    e.hp = Math.max(0, e.hp - effectiveDmg);
+    // Provoke mob immediately on ranged or melee damage so sniped enemies ALWAYS retaliate!
+    e.provokedTimer = 22.0;
+    for (const allyE of enemies) {
+      if (allyE.alive && allyE !== e && Math.hypot(allyE.x - e.x, allyE.z - e.z) <= 14) {
+        allyE.provokedTimer = Math.max(allyE.provokedTimer, 16.0);
+      }
+    }
     if (e.hp <= 0) {
       e.alive = false;
       e.mesh.visible = false;
@@ -2552,13 +2684,26 @@ export function createAdventureWorldLayer(
     return true;
   };
 
-  const damageGenerator = (g: ShieldGeneratorRuntime, dmg: number): boolean => {
+  const damageGenerator = (
+    g: ShieldGeneratorRuntime,
+    dmg: number,
+    fromAuthoritative = false
+  ): boolean => {
     if (g.destroyed) return false;
-    g.hp = Math.max(0, g.hp - dmg);
     lastDamagedHostile = { id: g.id, kind: 'generator', timer: 3.0 };
     cb.spawnParticles(new THREE.Vector3(g.x, g.y + 2.4, g.z), 9, '#38bdf8', 5.5, 0.85);
     cb.spawnFloatingDamage(new THREE.Vector3(g.x, g.y + 3.4, g.z), `-${Math.round(dmg)}`, '#7dd3fc');
     cb.onHitConfirm();
+    if (isCoopClient() && !fromAuthoritative) {
+      cb.onCoopHostileHit?.({
+        kind: 'generator',
+        id: g.id,
+        damage: Math.max(1, Math.round(dmg)),
+        hitKind: 'ranged',
+      });
+      return true;
+    }
+    g.hp = Math.max(0, g.hp - dmg);
     if (g.hp <= 0) {
       g.destroyed = true;
       g.root.visible = false;
@@ -2578,13 +2723,26 @@ export function createAdventureWorldLayer(
     return true;
   };
 
-  const damageTurret = (t: (typeof turrets)[number], dmg: number): boolean => {
+  const damageTurret = (
+    t: (typeof turrets)[number],
+    dmg: number,
+    fromAuthoritative = false
+  ): boolean => {
     if (t.destroyed) return false;
-    t.hp = Math.max(0, t.hp - dmg);
     lastDamagedHostile = { id: t.id, kind: 'turret', timer: 3.0 };
     cb.spawnParticles(new THREE.Vector3(t.x, t.y + 1.8, t.z), 8, '#f97316', 5.0, 0.75);
     cb.spawnFloatingDamage(new THREE.Vector3(t.x, t.y + 2.6, t.z), `-${Math.round(dmg)}`, '#fb923c');
     cb.onHitConfirm();
+    if (isCoopClient() && !fromAuthoritative) {
+      cb.onCoopHostileHit?.({
+        kind: 'turret',
+        id: t.id,
+        damage: Math.max(1, Math.round(dmg)),
+        hitKind: 'ranged',
+      });
+      return true;
+    }
+    t.hp = Math.max(0, t.hp - dmg);
     if (t.hp <= 0) {
       t.destroyed = true;
       t.rig.root.visible = false;
@@ -2604,11 +2762,20 @@ export function createAdventureWorldLayer(
     return true;
   };
 
-  const damageWall = (w: WallRuntime, dmg: number): boolean => {
+  const damageWall = (w: WallRuntime, dmg: number, fromAuthoritative = false): boolean => {
     if (w.destroyed || !w.destructible) return false;
-    w.hp = Math.max(0, w.hp - dmg);
     cb.spawnParticles(new THREE.Vector3(w.x, w.baseY + 2.0, w.z), 6, '#fbbf24', 4.0, 0.65);
     cb.onHitConfirm();
+    if (isCoopClient() && !fromAuthoritative) {
+      cb.onCoopHostileHit?.({
+        kind: w.isGate ? 'gate' : 'wall',
+        id: w.id,
+        damage: Math.max(1, Math.round(dmg)),
+        hitKind: 'melee',
+      });
+      return true;
+    }
+    w.hp = Math.max(0, w.hp - dmg);
     if (w.hp <= 0) {
       w.destroyed = true;
       if (w.mesh) w.mesh.visible = false;
@@ -2634,7 +2801,8 @@ export function createAdventureWorldLayer(
   const damageBoss = (
     mb: ManagedBossEntry,
     dmg: number,
-    source: 'melee' | 'ranged'
+    source: 'melee' | 'ranged',
+    fromAuthoritative = false
   ): boolean => {
     if (!mb.awakened || !mb.runtime.alive || mb.vanishTimer > 0) return false;
     let adjustedDmg = dmg;
@@ -2643,8 +2811,32 @@ export function createAdventureWorldLayer(
       const weak = computeShadowBossWeakening(litCount, lightAltars.length);
       adjustedDmg = Math.max(1, Math.round(dmg * weak.damageTakenMult));
     }
-    const res = applyDamageToAdventureBoss(mb.runtime, adjustedDmg, source);
     lastDamagedHostile = { id: mb.slotId, kind: 'boss', timer: 3.0 };
+    if (isCoopClient() && !fromAuthoritative) {
+      cb.spawnParticles(
+        new THREE.Vector3(mb.runtime.x, mb.runtime.y + 2.5, mb.runtime.z),
+        10,
+        mb.runtime.meleeShieldActive && source === 'melee' ? '#38bdf8' : '#f43f5e',
+        6.0,
+        0.95
+      );
+      cb.spawnFloatingDamage(
+        new THREE.Vector3(mb.runtime.x, mb.runtime.y + 4.4, mb.runtime.z),
+        mb.runtime.meleeShieldActive && source === 'melee'
+          ? `-${Math.round(adjustedDmg * 0.45)} (щит)`
+          : `-${Math.round(adjustedDmg)}`,
+        mb.runtime.meleeShieldActive && source === 'melee' ? '#7dd3fc' : '#fda4af'
+      );
+      cb.onHitConfirm();
+      cb.onCoopHostileHit?.({
+        kind: 'boss',
+        id: mb.slotId,
+        damage: Math.max(1, Math.round(dmg)),
+        hitKind: source,
+      });
+      return true;
+    }
+    const res = applyDamageToAdventureBoss(mb.runtime, adjustedDmg, source);
     cb.spawnParticles(
       new THREE.Vector3(mb.runtime.x, mb.runtime.y + 2.5, mb.runtime.z),
       10,
@@ -2713,22 +2905,207 @@ export function createAdventureWorldLayer(
           4.6
         );
         soundEngine.play('dna');
+        notifyObjectiveCompleted();
       }
     }
     return true;
   };
 
-  const damageSafari = (s: SafariRuntime, dmg: number): boolean => {
+  const damageSafari = (
+    s: SafariRuntime,
+    dmg: number,
+    fromAuthoritative = false
+  ): boolean => {
     if (s.captured) return false;
+    cb.spawnParticles(new THREE.Vector3(s.x, 1.1, s.z), 6, '#facc15', 3.5, 0.6);
+    cb.onHitConfirm();
+    if (isCoopClient() && !fromAuthoritative) {
+      cb.onCoopHostileHit?.({
+        kind: 'safari',
+        id: s.id,
+        damage: Math.max(1, Math.round(dmg)),
+        hitKind: 'melee',
+      });
+      return true;
+    }
     s.hp = Math.max(15, s.hp - dmg * 0.65);
     if (s.hp <= s.maxHp * 0.45 && !s.dazed) {
       s.dazed = true;
       cb.showToast(`${s.speciesName} ослаблен! Подойдите и нажмите [E] для поимки.`, 2.8);
     }
-    cb.spawnParticles(new THREE.Vector3(s.x, 1.1, s.z), 6, '#facc15', 3.5, 0.6);
-    cb.onHitConfirm();
     return true;
   };
+
+  // Authoritative objective helpers shared between host local interactions and remote co-op actions
+  const activateLightAltarById = (altarId: string): boolean => {
+    const altar = lightAltars.find((a) => a.spec.id === altarId);
+    if (!altar || altar.lit) return false;
+    altar.lit = true;
+    altar.light.intensity = 52;
+    altar.crystalMat.color.set('#fef9c3');
+    altar.crystalMat.emissive.set('#fbbf24');
+    altar.crystalMat.emissiveIntensity = 2.4;
+    altar.beaconMesh.visible = true;
+    altar.haloMesh.visible = true;
+    const litCount = lightAltars.filter((a) => a.lit).length;
+    cb.spawnParticles(
+      new THREE.Vector3(altar.spec.x, altar.spec.y + 2.4, altar.spec.z),
+      26,
+      '#fde047',
+      7.2,
+      1.1
+    );
+    soundEngine.play('dna');
+    if (litCount >= lightAltars.length && planet.bossTriggerMode === 'after_altars') {
+      awakenAllBosses(
+        '✨ ВСЕ 3 АЛТАРЯ СВЕТА ЗАЖЖЕНЫ! Владыка Теней ослаблен и выходит из мрака!'
+      );
+    } else {
+      cb.showToast(
+        `✨ ${altar.spec.label} зажжён (${litCount}/${lightAltars.length})! Сектор освещён, тень слабеет!`,
+        3.4
+      );
+    }
+    return true;
+  };
+
+  const activateKeyById = (keyId: string): boolean => {
+    const k = keyStates.find((it) => it.id === keyId);
+    if (!k || k.activated) return false;
+    k.activated = true;
+    collectedKeyIds.add(k.id);
+    k.rig.setActivated(true);
+    const count = keyStates.filter((it) => it.activated).length;
+    cb.showToast(`Активирован ${k.label} (${count}/${keyStates.length})!`, 2.6);
+    soundEngine.play('pickup');
+    if (count >= keyStates.length) {
+      if (planet.bossTriggerMode === 'after_keys') {
+        awakenAllBosses(
+          '🌊 ВСЕ 3 ЖЕМЧУЖНЫХ КЛЮЧА АКТИВИРОВАНЫ! Из бездны пробуждается Морской Левиафан!'
+        );
+      } else {
+        relicUnlocked = true;
+        relicRig?.setUnlocked(true);
+        cb.showToast('Все ключи активированы! Хранилище реликвии открыто!', 3.6);
+        soundEngine.play('dna');
+      }
+    }
+    return true;
+  };
+
+  const activatePuzzlePlateById = (plateId: string): boolean => {
+    const p = plates.find((it) => it.id === plateId);
+    if (!p || p.activated || relicUnlocked) return false;
+    p.activated = true;
+    p.rig.setActivated(true);
+    const done = plates.filter((it) => it.activated).length;
+    soundEngine.play('pickup');
+    const baseX = effectiveRelicPos?.x ?? 0;
+    const baseZ = effectiveRelicPos?.z ?? -10;
+    for (let k = 0; k < 2; k++) {
+      const ang = (done * 1.4 + k * Math.PI) % (Math.PI * 2);
+      const sx = baseX + Math.cos(ang) * 9.5;
+      const sz = baseZ + Math.sin(ang) * 9.5;
+      const sy = getGroundHeightAt(sx, sz, 0);
+      spawnEnemyRuntime({
+        id: `plate_ambush_${done}_${k}`,
+        name: k === 0 ? 'Конструкт-Щитоносец' : 'Призмо-Каратель',
+        x: sx,
+        y: sy,
+        z: sz,
+        hp: Math.round((k === 0 ? 195 : 150) * diffMult),
+        damage: Math.round(18 * (0.85 + (diff - 1) * 0.14)),
+        speed: 6.1,
+        scale: k === 0 ? 1.24 : 1.15,
+        isRanged: k === 1,
+        hasShield: k === 0,
+      });
+      cb.spawnParticles(new THREE.Vector3(sx, sy + 1.3, sz), 14, '#c084fc', 6.0, 0.9);
+    }
+    if (done >= plates.length) {
+      relicUnlocked = true;
+      relicRig?.setUnlocked(true);
+      cb.showToast('Все 4 плиты активны! Щит хранилища снят — заберите реликвию [E]!', 3.8);
+      soundEngine.play('dna');
+    } else {
+      cb.showToast(`Плита активирована (${done}/${plates.length})! Засада храма: +2 стража!`, 2.8);
+    }
+    return true;
+  };
+
+  const sealCoolingValveById = (valveId: string): boolean => {
+    const v = coolingValves.find((it) => it.spec.id === valveId);
+    if (!v || v.sealed) return false;
+    v.sealed = true;
+    v.progress = 1;
+    v.steamMesh.visible = false;
+    v.ringMat.color.set('#22d3ee');
+    v.ringMat.emissive.set('#06b6d4');
+    v.ringMat.emissiveIntensity = 1.6;
+    const doneCount = coolingValves.filter((it) => it.sealed).length;
+    cb.spawnParticles(new THREE.Vector3(v.spec.x, v.spec.y + 1.8, v.spec.z), 22, '#22d3ee', 6.8, 1.0);
+    soundEngine.play('dna');
+    if (doneCount >= coolingValves.length && planet.bossTriggerMode === 'after_valves') {
+      awakenAllBosses(
+        '🌋 ВСЕ 4 ВЕНТИЛЯ ПЕРЕКРЫТЫ! Из кратера пробуждается Магмовый Титан!'
+      );
+    } else {
+      cb.showToast(`❄ ${v.spec.label} перекрыт (${doneCount}/${coolingValves.length})!`, 2.8);
+    }
+    return true;
+  };
+
+  const collectRelicAction = (): boolean => {
+    if (!effectiveRelicPos || !relicUnlocked || relicCollected) return false;
+    relicCollected = true;
+    objectiveCompleted = true;
+    if (!relics.includes(planet.relicName)) relics.push(planet.relicName);
+    if (relicRig) {
+      relicRig.setCollected(true);
+    }
+    cb.showToast(`Реликвия «${planet.relicName}» получена! Вернитесь к кораблю [E]!`, 4.2);
+    soundEngine.play('dna');
+    notifyObjectiveCompleted();
+    return true;
+  };
+
+  const captureSafariById = (safariId: string, actorPos: THREE.Vector3): boolean => {
+    const s = safariList.find((it) => it.id === safariId);
+    if (!s || s.captured) return false;
+    s.captured = true;
+    s.mesh.visible = false;
+    s.ringMesh.visible = false;
+    if (!capturedCreatures.includes(s.speciesName)) {
+      capturedCreatures.push(s.speciesName);
+    }
+    cb.spawnParticles(new THREE.Vector3(s.x, 1.3, s.z), 20, '#38bdf8', 6.5, 1.0);
+    soundEngine.play('pickup');
+    if (capturedCreatures.length >= safariList.length) {
+      objectiveCompleted = true;
+      cb.showToast(
+        'Все 3 редких образца телепортированы на корабль! Вернитесь к кораблю [E]!',
+        4.2
+      );
+      soundEngine.play('dna');
+      notifyObjectiveCompleted();
+    } else {
+      cb.showToast(
+        `Пойман образец: ${s.speciesName} (${capturedCreatures.length}/${safariList.length})!`,
+        2.6
+      );
+      triggerSafariWave(actorPos, 'ambush');
+    }
+    return true;
+  };
+
+  const lerpAngle = (cur: number, target: number, alpha: number) => {
+    let diffA = ((target - cur + Math.PI) % (Math.PI * 2)) - Math.PI;
+    if (diffA < -Math.PI) diffA += Math.PI * 2;
+    return cur + diffA * alpha;
+  };
+
+  let lastAppliedSnapshotSeq = -1;
+  let lastSnapshotHostId: string | null = null;
 
   // Reveal initial fog around spawn in labyrinth
   if (labyrinthLayout && labyrinthExplored) {
@@ -3290,32 +3667,12 @@ export function createAdventureWorldLayer(
           Math.hypot(playerPos.x - altar.spec.x, playerPos.z - altar.spec.z) < 5.0 &&
           Math.abs(playerPos.y - altar.spec.y) < 3.6
         ) {
-          altar.lit = true;
-          altar.light.intensity = 52;
-          altar.crystalMat.color.set('#fef9c3');
-          altar.crystalMat.emissive.set('#fbbf24');
-          altar.crystalMat.emissiveIntensity = 2.4;
-          altar.beaconMesh.visible = true;
-          altar.haloMesh.visible = true;
-          const litCount = lightAltars.filter((a) => a.lit).length;
-          cb.spawnParticles(
-            new THREE.Vector3(altar.spec.x, altar.spec.y + 2.4, altar.spec.z),
-            26,
-            '#fde047',
-            7.2,
-            1.1
-          );
-          soundEngine.play('dna');
-          if (litCount >= lightAltars.length && planet.bossTriggerMode === 'after_altars') {
-            awakenAllBosses(
-              '✨ ВСЕ 3 АЛТАРЯ СВЕТА ЗАЖЖЕНЫ! Владыка Теней ослаблен и выходит из мрака!'
-            );
-          } else {
-            cb.showToast(
-              `✨ ${altar.spec.label} зажжён (${litCount}/${lightAltars.length})! Сектор освещён, тень слабеет!`,
-              3.4
-            );
+          if (isCoopClient()) {
+            cb.onCoopObjectiveAction?.('activate_altar', altar.spec.id);
+            soundEngine.play('dna');
+            return { handled: true };
           }
+          activateLightAltarById(altar.spec.id);
           return { handled: true };
         }
       }
@@ -3326,24 +3683,12 @@ export function createAdventureWorldLayer(
           Math.hypot(playerPos.x - k.x, playerPos.z - k.z) < 5.2 &&
           Math.abs(playerPos.y - k.y) < 4.2
         ) {
-          k.activated = true;
-          collectedKeyIds.add(k.id);
-          k.rig.setActivated(true);
-          const count = keyStates.filter((it) => it.activated).length;
-          cb.showToast(`Активирован ${k.label} (${count}/${keyStates.length})!`, 2.6);
-          soundEngine.play('pickup');
-          if (count >= keyStates.length) {
-            if (planet.bossTriggerMode === 'after_keys') {
-              awakenAllBosses(
-                '🌊 ВСЕ 3 ЖЕМЧУЖНЫХ КЛЮЧА АКТИВИРОВАНЫ! Из бездны пробуждается Морской Левиафан!'
-              );
-            } else {
-              relicUnlocked = true;
-              relicRig?.setUnlocked(true);
-              cb.showToast('Все ключи активированы! Хранилище реликвии открыто!', 3.6);
-              soundEngine.play('dna');
-            }
+          if (isCoopClient()) {
+            cb.onCoopObjectiveAction?.('collect_key', k.id);
+            soundEngine.play('pickup');
+            return { handled: true };
           }
+          activateKeyById(k.id);
           return { handled: true };
         }
       }
@@ -3355,41 +3700,24 @@ export function createAdventureWorldLayer(
         Math.hypot(playerPos.x - effectiveRelicPos.x, playerPos.z - effectiveRelicPos.z) < 5.6 &&
         Math.abs(playerPos.y - effectiveRelicPos.y) < 3.8
       ) {
-        relicCollected = true;
-        objectiveCompleted = true;
-        if (!relics.includes(planet.relicName)) relics.push(planet.relicName);
-        if (relicRig) {
-          relicRig.setCollected(true);
+        if (isCoopClient()) {
+          cb.onCoopObjectiveAction?.('collect_relic', 'relic');
+          soundEngine.play('dna');
+          return { handled: true };
         }
-        cb.showToast(`Реликвия «${planet.relicName}» получена! Вернитесь к кораблю [E]!`, 4.2);
-        soundEngine.play('dna');
+        collectRelicAction();
         return { handled: true };
       }
 
       if (planet.questType === 'safari_capture') {
         for (const s of safariList) {
           if (!s.captured && Math.hypot(playerPos.x - s.x, playerPos.z - s.z) < 6.4) {
-            s.captured = true;
-            s.mesh.visible = false;
-            s.ringMesh.visible = false;
-            capturedCreatures.push(s.speciesName);
-            cb.spawnParticles(new THREE.Vector3(s.x, 1.3, s.z), 20, '#38bdf8', 6.5, 1.0);
-            soundEngine.play('pickup');
-            if (capturedCreatures.length >= safariList.length) {
-              objectiveCompleted = true;
-              cb.showToast(
-                'Все 3 редких образца телепортированы на корабль! Вернитесь к кораблю [E]!',
-                4.2
-              );
-              soundEngine.play('dna');
-            } else {
-              cb.showToast(
-                `Пойман образец: ${s.speciesName} (${capturedCreatures.length}/${safariList.length})!`,
-                2.6
-              );
-              // Immediate ambush wave on every rare animal capture!
-              triggerSafariWave(playerPos, 'ambush');
+            if (isCoopClient()) {
+              cb.onCoopObjectiveAction?.('capture_safari', s.id);
+              soundEngine.play('pickup');
+              return { handled: true };
             }
+            captureSafariById(s.id, playerPos);
             return { handled: true };
           }
         }
@@ -3471,10 +3799,17 @@ export function createAdventureWorldLayer(
         }
       }
 
-      // Dynamic Rising Lava (p08_magma_caldera)
+      // Dynamic Rising Lava (p08_magma_caldera — tightly synced via host lavaElapsedSec in co-op)
+      if (!isCoopClient()) {
+        lastHostElapsed = elapsed;
+      } else if (syncedLavaElapsed !== null) {
+        syncedLavaElapsed += dt;
+      }
       if (planet.risingLava && risingLavaVisuals) {
-        const lavaSnap = evaluateRisingLava(elapsed, planet.risingLava);
-        risingLavaVisuals.update(lavaSnap.currentY, elapsed, lavaSnap.isDangerous);
+        const lavaClock =
+          isCoopClient() && syncedLavaElapsed !== null ? syncedLavaElapsed : elapsed;
+        const lavaSnap = evaluateRisingLava(lavaClock, planet.risingLava);
+        risingLavaVisuals.update(lavaSnap.currentY, lavaClock, lavaSnap.isDangerous);
         lastLavaHud = lavaSnap.warningText
           ? {
               text: lavaSnap.warningText,
@@ -3520,20 +3855,14 @@ export function createAdventureWorldLayer(
           v.wheelMesh.rotation.z += dt * 4.5;
           activeValveHud = { label: v.spec.label, progress: v.progress };
           if (v.progress >= 1) {
-            v.sealed = true;
-            v.steamMesh.visible = false;
-            v.ringMat.color.set('#22d3ee');
-            v.ringMat.emissive.set('#06b6d4');
-            v.ringMat.emissiveIntensity = 1.6;
-            const doneCount = coolingValves.filter((it) => it.sealed).length;
-            cb.spawnParticles(new THREE.Vector3(v.spec.x, v.spec.y + 1.8, v.spec.z), 22, '#22d3ee', 6.8, 1.0);
-            soundEngine.play('dna');
-            if (doneCount >= coolingValves.length && planet.bossTriggerMode === 'after_valves') {
-              awakenAllBosses(
-                '🌋 ВСЕ 4 ВЕНТИЛЯ ПЕРЕКРЫТЫ! Из кратера пробуждается Магмовый Титан!'
-              );
+            if (isCoopClient()) {
+              const nowMs = Date.now();
+              if (nowMs - lastClientObjectiveEmitAt > 600) {
+                lastClientObjectiveEmitAt = nowMs;
+                cb.onCoopObjectiveAction?.('seal_valve', v.spec.id);
+              }
             } else {
-              cb.showToast(`❄ ${v.spec.label} перекрыт (${doneCount}/${coolingValves.length})!`, 2.8);
+              sealCoolingValveById(v.spec.id);
             }
           }
         } else {
@@ -3605,8 +3934,8 @@ export function createAdventureWorldLayer(
         lastWindHud = null;
       }
 
-      // Colosseum 3-Wave Progression -> Twin Bosses (p12_twin_colosseum)
-      if (planet.colosseumWaves && !bossesAwakened) {
+      // Colosseum 3-Wave Progression -> Twin Bosses (p12_twin_colosseum, host-authoritative in co-op)
+      if (planet.colosseumWaves && !bossesAwakened && !isCoopClient()) {
         const aliveWaveUnits = enemies.filter((e) => e.alive && e.isColosseumWaveUnit).length;
         if (colosseumWave === 0) {
           colosseumNextWaveDelay -= dt;
@@ -3800,60 +4129,159 @@ export function createAdventureWorldLayer(
               a.reviveTimer <= 0 &&
               Math.hypot(a.pos.x - p.x, a.pos.z - p.z) < p.radius + 1.0
           );
-          if (playerOn || allyOn) {
-            p.activated = true;
-            p.rig.setActivated(true);
-            const done = plates.filter((it) => it.activated).length;
-            soundEngine.play('pickup');
-            // Spawn 2 Crystal Construct ambush guards near central plaza
-            const baseX = effectiveRelicPos?.x ?? 0;
-            const baseZ = effectiveRelicPos?.z ?? -10;
-            for (let k = 0; k < 2; k++) {
-              const ang = (done * 1.4 + k * Math.PI) % (Math.PI * 2);
-              const sx = baseX + Math.cos(ang) * 9.5;
-              const sz = baseZ + Math.sin(ang) * 9.5;
-              const sy = getGroundHeightAt(sx, sz, 0);
-              spawnEnemyRuntime({
-                id: `plate_ambush_${done}_${k}`,
-                name: k === 0 ? 'Конструкт-Щитоносец' : 'Призмо-Каратель',
-                x: sx,
-                y: sy,
-                z: sz,
-                hp: Math.round((k === 0 ? 195 : 150) * diffMult),
-                damage: Math.round(18 * (0.85 + (diff - 1) * 0.14)),
-                speed: 6.1,
-                scale: k === 0 ? 1.24 : 1.15,
-                isRanged: k === 1,
-                hasShield: k === 0,
-              });
-              cb.spawnParticles(new THREE.Vector3(sx, sy + 1.3, sz), 14, '#c084fc', 6.0, 0.9);
-            }
-            if (done >= plates.length) {
-              relicUnlocked = true;
-              relicRig?.setUnlocked(true);
-              cb.showToast('Все 4 плиты активны! Щит хранилища снят — заберите реликвию [E]!', 3.8);
-              soundEngine.play('dna');
+          const remoteOn =
+            !isCoopClient() &&
+            coopRole.remotePlayers.some(
+              (rp) =>
+                rp.alive &&
+                !rp.downed &&
+                Math.hypot(rp.x - p.x, rp.z - p.z) < p.radius + 0.9 &&
+                Math.abs(rp.y - p.elevation) < 2.2
+            );
+          if (playerOn || allyOn || remoteOn) {
+            if (isCoopClient()) {
+              const nowMs = Date.now();
+              if (nowMs - lastClientObjectiveEmitAt > 650) {
+                lastClientObjectiveEmitAt = nowMs;
+                cb.onCoopObjectiveAction?.('activate_plate', p.id);
+              }
             } else {
-              cb.showToast(`Плита активирована (${done}/${plates.length})! Засада храма: +2 стража!`, 2.8);
+              activatePuzzlePlateById(p.id);
             }
           }
         }
       }
 
-      // Defense Turrets
+      // Non-host Co-op Client Mode: smoothly interpolate host-authoritative enemies, safari targets & bosses at 60 FPS!
+      if (isCoopClient()) {
+        const netAlpha = Math.min(1, 1 - Math.exp(-12 * dt));
+        for (const e of enemies) {
+          if (!e.alive) {
+            e.mesh.visible = false;
+            if (e.healBeamMesh) e.healBeamMesh.visible = false;
+            continue;
+          }
+          e.hitFlash = Math.max(0, e.hitFlash - dt);
+          e.attackAnimTimer = Math.max(0, e.attackAnimTimer - dt * 2.2);
+          let moveSpeed = 0;
+          if (e.netX !== undefined && e.netY !== undefined && e.netZ !== undefined) {
+            const prevX = e.x;
+            const prevZ = e.z;
+            e.x += (e.netX - e.x) * netAlpha;
+            e.y += (e.netY - e.y) * netAlpha;
+            e.z += (e.netZ - e.z) * netAlpha;
+            if (e.netYaw !== undefined) {
+              e.yaw = lerpAngle(e.yaw, e.netYaw, netAlpha);
+            }
+            moveSpeed = Math.min(8.5, Math.hypot(e.x - prevX, e.z - prevZ) / Math.max(0.016, dt));
+          }
+          e.updateAnim(elapsed, moveSpeed, e.attackAnimTimer);
+          e.mesh.visible = true;
+          e.mesh.position.set(e.x, e.y, e.z);
+          e.mesh.rotation.y = e.yaw;
+        }
+
+        for (const s of safariList) {
+          if (s.captured) {
+            s.mesh.visible = false;
+            s.ringMesh.visible = false;
+            continue;
+          }
+          if (s.netX !== undefined && s.netZ !== undefined) {
+            s.x += (s.netX - s.x) * netAlpha;
+            s.z += (s.netZ - s.z) * netAlpha;
+            if (s.netYaw !== undefined) s.yaw = lerpAngle(s.yaw, s.netYaw, netAlpha);
+          }
+          s.mesh.visible = true;
+          s.ringMesh.visible = true;
+          const sy = getGroundHeightAt(s.x, s.z, 0);
+          s.mesh.position.set(s.x, sy, s.z);
+          s.mesh.rotation.y = s.yaw;
+          s.ringMesh.position.set(s.x, sy + 0.16, s.z);
+          s.ringMesh.scale.setScalar(s.dazed ? 1.25 + Math.sin(elapsed * 6) * 0.15 : 1.0);
+        }
+
+        for (const mb of managedBosses) {
+          if (!mb.awakened || !mb.runtime.alive || mb.vanishTimer > 0) {
+            mb.rig.root.visible = false;
+            mb.shieldDome.visible = false;
+            continue;
+          }
+          if (mb.netX !== undefined && mb.netY !== undefined && mb.netZ !== undefined) {
+            mb.runtime.x += (mb.netX - mb.runtime.x) * netAlpha;
+            mb.runtime.y += (mb.netY - mb.runtime.y) * netAlpha;
+            mb.runtime.z += (mb.netZ - mb.runtime.z) * netAlpha;
+            if (mb.netYaw !== undefined) {
+              mb.runtime.yaw = lerpAngle(mb.runtime.yaw, mb.netYaw, netAlpha);
+            }
+          }
+          mb.rig.root.visible = true;
+          mb.rig.root.position.set(mb.runtime.x, mb.runtime.y, mb.runtime.z);
+          mb.rig.root.rotation.y = mb.runtime.yaw;
+          mb.rig.root.scale.setScalar(mb.baseScale * mb.enrage.scaleMult);
+          mb.shieldDome.visible = mb.runtime.meleeShieldActive;
+          if (mb.runtime.meleeShieldActive) {
+            mb.shieldDome.position.set(
+              mb.runtime.x,
+              mb.runtime.y + mb.runtime.scale * 1.05,
+              mb.runtime.z
+            );
+            mb.shieldDome.rotation.y += dt * 1.1;
+          }
+        }
+        return;
+      }
+
+      // Build shared co-op combat target lists (host simulates fair aggro across local player, remote teammates & allies)
+      const playerOnlyTargets: CoopCombatTarget[] = [
+        {
+          id: '__player__',
+          kind: 'local_player',
+          x: playerPos.x,
+          y: playerPos.y,
+          z: playerPos.z,
+          alive: true,
+          downed: coopRole.localDowned,
+        },
+        ...coopRole.remotePlayers.map((rp) => ({
+          id: rp.playerId,
+          kind: 'remote_player' as const,
+          x: rp.x,
+          y: rp.y,
+          z: rp.z,
+          alive: rp.alive,
+          downed: rp.downed,
+        })),
+      ];
+      const allCombatTargets: CoopCombatTarget[] = [
+        ...playerOnlyTargets,
+        ...allies
+          .filter((a) => a.recruited && a.reviveTimer <= 0)
+          .map((a) => ({
+            id: a.id,
+            kind: 'ally' as const,
+            x: a.pos.x,
+            y: a.pos.y,
+            z: a.pos.z,
+            alive: true,
+            downed: false,
+          })),
+      ];
+
+      // Defense Turrets (target nearest alive player or remote teammate)
       for (const t of turrets) {
         if (t.destroyed) continue;
-        const dx = playerPos.x - t.x;
-        const dz = playerPos.z - t.z;
-        const d = Math.hypot(dx, dz);
-        if (d < 36) {
+        const tgt = pickNearestAliveCombatTarget(t.x, t.z, playerOnlyTargets, 36);
+        if (tgt) {
+          const dx = tgt.x - t.x;
+          const dz = tgt.z - t.z;
           t.rig.headGroup.rotation.y = Math.atan2(dx, dz);
           t.fireCd -= dt;
           if (t.fireCd <= 0) {
             t.fireCd = 2.0;
             const orig = new THREE.Vector3(t.x, t.y + 2.1, t.z);
-            const aim = playerPos.clone().add(new THREE.Vector3(0, 1.0, 0)).sub(orig).normalize();
-            cb.fireEnemyProjectile(orig, aim.multiplyScalar(22), Math.round(13 * diffMult));
+            const aim = new THREE.Vector3(tgt.x, tgt.y + 1.0, tgt.z).sub(orig).normalize();
+            emitEnemyProjectile(orig, aim.multiplyScalar(22), Math.round(13 * diffMult));
           }
         }
       }
@@ -3866,7 +4294,7 @@ export function createAdventureWorldLayer(
         }
       }
 
-      // Resolve local Elite/MiniBoss telegraphs
+      // Resolve local Elite/MiniBoss telegraphs (hits local player, allies & remote teammates!)
       for (let i = eliteTelegraphs.length - 1; i >= 0; i--) {
         const et = eliteTelegraphs[i];
         et.elapsed += dt;
@@ -3881,9 +4309,28 @@ export function createAdventureWorldLayer(
             6.5,
             0.9
           );
-          if (Math.hypot(playerPos.x - et.x, playerPos.z - et.z) <= et.radius && playerPos.y < et.y + 3.2) {
+          if (
+            !coopRole.localDowned &&
+            Math.hypot(playerPos.x - et.x, playerPos.z - et.z) <= et.radius &&
+            playerPos.y < et.y + 3.2
+          ) {
             cb.damagePlayer(et.damage, 'melee');
             if (et.stunSec > 0) cb.stunPlayer?.(et.stunSec);
+          }
+          for (const rp of coopRole.remotePlayers) {
+            if (
+              rp.alive &&
+              !rp.downed &&
+              Math.hypot(rp.x - et.x, rp.z - et.z) <= et.radius &&
+              rp.y < et.y + 3.2
+            ) {
+              cb.onCoopDamageRemotePlayer?.(
+                rp.playerId,
+                et.damage,
+                'melee',
+                et.stunSec > 0 ? et.stunSec : undefined
+              );
+            }
           }
           for (const a of allies) {
             if (a.recruited && a.reviveTimer <= 0 && Math.hypot(a.pos.x - et.x, a.pos.z - et.z) <= et.radius) {
@@ -3947,23 +4394,11 @@ export function createAdventureWorldLayer(
           }
         }
 
-        let targetX = playerPos.x;
-        let targetY = playerPos.y;
-        let targetZ = playerPos.z;
-        let targetAllyId: string | null = null;
-        let bestD = Math.hypot(playerPos.x - e.x, playerPos.z - e.z);
-
-        for (const a of allies) {
-          if (!a.recruited || a.reviveTimer > 0) continue;
-          const ad = Math.hypot(a.pos.x - e.x, a.pos.z - e.z);
-          if (ad < bestD - 1.5) {
-            bestD = ad;
-            targetX = a.pos.x;
-            targetY = a.pos.y;
-            targetZ = a.pos.z;
-            targetAllyId = a.id;
-          }
-        }
+        const chosenTarget = pickNearestAliveCombatTarget(e.x, e.z, allCombatTargets);
+        const targetX = chosenTarget ? chosenTarget.x : playerPos.x;
+        const targetY = chosenTarget ? chosenTarget.y : playerPos.y;
+        const targetZ = chosenTarget ? chosenTarget.z : playerPos.z;
+        const bestD = chosenTarget ? Math.hypot(targetX - e.x, targetZ - e.z) : 9999;
 
         const aggroDist =
           e.isSafariWaveUnit || e.isColosseumWaveUnit
@@ -3975,14 +4410,15 @@ export function createAdventureWorldLayer(
                 : 36;
         const isProvoked = e.provokedTimer > 0;
         const canSee =
-          isProvoked ||
-          (bestD < aggroDist &&
-            (!labyrinthLayout || hasLabyrinthLineOfSight(labyrinthLayout, e.x, e.z, targetX, targetZ)));
+          Boolean(chosenTarget) &&
+          (isProvoked ||
+            (bestD < aggroDist &&
+              (!labyrinthLayout || hasLabyrinthLineOfSight(labyrinthLayout, e.x, e.z, targetX, targetZ))));
 
         let currentMoveSpeed = 0;
         const voidLimit = (planet.voidFloorY ?? -14) + 2.8;
 
-        if (canSee) {
+        if (canSee && chosenTarget) {
           const dx = targetX - e.x;
           const dz = targetZ - e.z;
           const d = Math.hypot(dx, dz) || 0.001;
@@ -4014,7 +4450,6 @@ export function createAdventureWorldLayer(
               const moved = resolveWallCollision(nx, nz, e.y, 0.85 * e.scale);
               const nextGround = getGroundHeightAt(moved.x, moved.z, e.y);
               if (planet.isSkyWorld && nextGround <= voidLimit) {
-                // Ground enemies on sky islands stop at the cliff edge instead of walking off
                 currentMoveSpeed = 0;
               } else {
                 e.x = moved.x;
@@ -4024,7 +4459,6 @@ export function createAdventureWorldLayer(
               }
             }
           } else if (e.isHealer && d < 9.5) {
-            // Healers kite away from melee pressure!
             const moved = resolveWallCollision(
               e.x - (dx / d) * e.speed * 0.72 * dt,
               e.z - (dz / d) * e.speed * 0.72 * dt,
@@ -4062,7 +4496,7 @@ export function createAdventureWorldLayer(
               e.attackAnimTimer = 1.0;
               const orig = new THREE.Vector3(e.x, e.y + 1.35 * e.scale, e.z);
               const aim = new THREE.Vector3(targetX, targetY + 0.9, targetZ).sub(orig).normalize();
-              cb.fireEnemyProjectile(orig, aim.multiplyScalar(isProvoked ? 25 : 22), e.damage);
+              emitEnemyProjectile(orig, aim.multiplyScalar(isProvoked ? 25 : 22), e.damage);
             } else if (
               !e.isRanged &&
               !e.isHealer &&
@@ -4076,8 +4510,16 @@ export function createAdventureWorldLayer(
                     ? 1.55
                     : 1.25;
               e.attackAnimTimer = 1.0;
-              if (targetAllyId) {
-                cb.damageAlly(targetAllyId, e.damage);
+              if (chosenTarget.kind === 'ally') {
+                cb.damageAlly(chosenTarget.id, e.damage);
+              } else if (chosenTarget.kind === 'remote_player') {
+                cb.onCoopDamageRemotePlayer?.(
+                  chosenTarget.id,
+                  e.damage,
+                  'melee',
+                  undefined,
+                  e.isVenomous ? 4.2 : undefined
+                );
               } else {
                 cb.damagePlayer(e.damage, 'melee');
                 if (e.isVenomous) {
@@ -4113,12 +4555,11 @@ export function createAdventureWorldLayer(
               d > 9 &&
               d < 52
             ) {
-              // Provoked melee mobs marooned across a sky-island gap hurl a retaliatory bolt instead of standing idle!
               e.attackCd = 2.4;
               e.attackAnimTimer = 1.0;
               const orig = new THREE.Vector3(e.x, e.y + 1.35 * e.scale, e.z);
               const aim = new THREE.Vector3(targetX, targetY + 0.9, targetZ).sub(orig).normalize();
-              cb.fireEnemyProjectile(orig, aim.multiplyScalar(23), Math.round(e.damage * 0.78));
+              emitEnemyProjectile(orig, aim.multiplyScalar(23), Math.round(e.damage * 0.78));
             }
           }
         }
@@ -4136,14 +4577,14 @@ export function createAdventureWorldLayer(
         e.mesh.rotation.y = e.yaw;
       }
 
-      // Safari Rare Creatures AI
+      // Safari Rare Creatures AI (flee from nearest alive player or remote teammate)
       for (const s of safariList) {
         if (s.captured) continue;
-        const dP = Math.hypot(playerPos.x - s.x, playerPos.z - s.z);
+        const nearP = pickNearestAliveCombatTarget(s.x, s.z, playerOnlyTargets, 15);
         let moveAngle = s.wanderAngle;
         let spd = s.dazed ? 1.4 : 2.3;
-        if (dP < 15 && !s.dazed) {
-          moveAngle = Math.atan2(s.x - playerPos.x, s.z - playerPos.z);
+        if (nearP && !s.dazed) {
+          moveAngle = Math.atan2(s.x - nearP.x, s.z - nearP.z);
           spd = s.speed;
         } else {
           s.wanderTimer -= dt;
@@ -4167,7 +4608,7 @@ export function createAdventureWorldLayer(
         s.ringMesh.scale.setScalar(s.dazed ? 1.25 + Math.sin(elapsed * 6) * 0.15 : 1.0);
       }
 
-      // Multi-Boss & Twin-Boss AI + Hardcore Specialties + Unified Pooled Telegraph Visuals
+      // Multi-Boss & Twin-Boss AI + Hardcore Specialties + Shared Co-op Aggro + Unified Pooled Telegraph Visuals
       const activeTelegraphs: AdventureBossRuntime['telegraphs'] = [];
       const activeShockwaves: AdventureBossRuntime['shockwaves'] = [];
       const activePuddles: AdventureBossRuntime['acidPuddles'] = [];
@@ -4179,37 +4620,46 @@ export function createAdventureWorldLayer(
           continue;
         }
 
-        // Shadow Lord: vanishes into shadows (min 7.5s teleport CD), reappears behind hero with 0.9s visible telegraph -> 1 strike -> 1.2s recovery pause!
+        const bossTarget =
+          pickNearestAliveCombatTarget(mb.runtime.x, mb.runtime.z, playerOnlyTargets) ??
+          playerOnlyTargets[0];
+        const btX = bossTarget.x;
+        const btY = bossTarget.y;
+        const btZ = bossTarget.z;
+        const btYaw =
+          bossTarget.kind === 'remote_player'
+            ? (coopRole.remotePlayers.find((r) => r.playerId === bossTarget.id)?.rotY ?? 0)
+            : _playerYaw;
+
+        // Shadow Lord: vanishes into shadows (min 7.5s teleport CD), reappears behind target with 0.9s visible telegraph -> 1 strike -> 1.2s recovery pause!
         if (mb.spec.specialty === 'shadow_lord') {
           if (mb.vanishTimer > 0) {
             mb.vanishTimer -= dt;
             mb.rig.root.visible = false;
             mb.shieldDome.visible = false;
             if (mb.vanishTimer <= 0) {
-              const behindX = playerPos.x - Math.sin(_playerYaw) * 5.4;
-              const behindZ = playerPos.z - Math.cos(_playerYaw) * 5.4;
-              const pos = resolveWallCollision(behindX, behindZ, playerPos.y, 1.8);
+              const behindX = btX - Math.sin(btYaw) * 5.4;
+              const behindZ = btZ - Math.cos(btYaw) * 5.4;
+              const pos = resolveWallCollision(behindX, behindZ, btY, 1.8);
               mb.runtime.x = pos.x;
               mb.runtime.z = pos.z;
-              mb.runtime.y = getGroundHeightAt(pos.x, pos.z, playerPos.y);
-              mb.runtime.yaw = Math.atan2(playerPos.x - pos.x, playerPos.z - pos.z);
+              mb.runtime.y = getGroundHeightAt(pos.x, pos.z, btY);
+              mb.runtime.yaw = Math.atan2(btX - pos.x, btZ - pos.z);
               mb.rig.root.visible = true;
               mb.rig.root.position.set(mb.runtime.x, mb.runtime.y, mb.runtime.z);
               mb.rig.root.rotation.y = mb.runtime.yaw;
-              // Bright glowing eye flash + shadow burst telegraph
               cb.spawnParticles(new THREE.Vector3(pos.x, mb.runtime.y + 2.4, pos.z), 26, '#f43f5e', 7.2, 1.15);
               cb.spawnParticles(new THREE.Vector3(pos.x, mb.runtime.y + 2.1, pos.z), 18, '#c084fc', 6.4, 1.0);
               spawnEliteTelegraph(
-                playerPos.x,
-                getGroundHeightAt(playerPos.x, playerPos.z, playerPos.y),
-                playerPos.z,
+                btX,
+                getGroundHeightAt(btX, btZ, btY),
+                btZ,
                 5.6,
                 'splash',
                 Math.round(30 * (0.9 + (diff - 1) * 0.14)),
                 0,
                 BOSS_SHADOW_TELEGRAPH_SEC
               );
-              // Pause during 0.9s telegraph + mandatory 1.2s recovery pause after 1 strike!
               mb.runtime.attackRecoveryTimer =
                 BOSS_SHADOW_TELEGRAPH_SEC + BOSS_POST_STRIKE_RECOVERY_SEC;
               mb.runtime.meleeCd = Math.max(
@@ -4272,13 +4722,13 @@ export function createAdventureWorldLayer(
           if (mb.archonDiveCd <= 0) {
             mb.archonDiveCd = 7.2;
             const orig = new THREE.Vector3(mb.runtime.x, mb.runtime.y + 3.2, mb.runtime.z);
-            const baseYaw = Math.atan2(playerPos.x - mb.runtime.x, playerPos.z - mb.runtime.z);
+            const baseYaw = Math.atan2(btX - mb.runtime.x, btZ - mb.runtime.z);
             for (let k = -2; k <= 2; k++) {
               const ang = baseYaw + k * 0.2;
               const vel = new THREE.Vector3(Math.sin(ang), -0.14, Math.cos(ang))
                 .normalize()
                 .multiplyScalar(25);
-              cb.fireEnemyProjectile(orig, vel, Math.round(18 * diffMult));
+              emitEnemyProjectile(orig, vel, Math.round(18 * diffMult));
             }
             cb.showToast('⚡ Крылатый Архонт выпускает веер молний!', 2.1);
           }
@@ -4288,7 +4738,7 @@ export function createAdventureWorldLayer(
         const events = stepAdventureBoss(
           mb.runtime,
           dt,
-          { id: '__player__', x: playerPos.x, y: playerPos.y, z: playerPos.z, isPlayer: true },
+          { id: bossTarget.id, x: btX, y: btY, z: btZ, isPlayer: true },
           diff,
           effectiveArenaRadius,
           getGroundHeightAt,
@@ -4303,10 +4753,10 @@ export function createAdventureWorldLayer(
         if (mb.spec.specialty === 'leviathan' && typeof planet.waterLevel === 'number') {
           const minY = (planet.seabedY ?? -14) + 1.8;
           const maxY = planet.waterLevel - 2.2;
-          const targetSwimY = Math.max(minY, Math.min(maxY, playerPos.y));
+          const targetSwimY = Math.max(minY, Math.min(maxY, btY));
           mb.runtime.y += (targetSwimY - mb.runtime.y) * Math.min(1, dt * 3.2);
         } else if (mb.spec.specialty === 'winged_archon') {
-          mb.runtime.y = Math.max(12.0, playerPos.y + 4.5) + Math.sin(elapsed * 2.8) * 0.9;
+          mb.runtime.y = Math.max(12.0, btY + 4.5) + Math.sin(elapsed * 2.8) * 0.9;
         }
 
         if (events.toastMessage) {
@@ -4314,8 +4764,18 @@ export function createAdventureWorldLayer(
         }
 
         for (const mh of events.meleeHits) {
-          cb.damagePlayer(Math.round(mh.damage * dmgMult), 'melee');
-          if (mh.stunSec > 0) cb.stunPlayer?.(mh.stunSec);
+          const hitDmg = Math.round(mh.damage * dmgMult);
+          if (bossTarget.kind === 'remote_player') {
+            cb.onCoopDamageRemotePlayer?.(
+              bossTarget.id,
+              hitDmg,
+              'melee',
+              mh.stunSec > 0 ? mh.stunSec : undefined
+            );
+          } else if (!coopRole.localDowned) {
+            cb.damagePlayer(hitDmg, 'melee');
+            if (mh.stunSec > 0) cb.stunPlayer?.(mh.stunSec);
+          }
         }
 
         for (const imp of events.areaImpacts) {
@@ -4328,11 +4788,27 @@ export function createAdventureWorldLayer(
             1.1
           );
           if (
+            !coopRole.localDowned &&
             Math.hypot(playerPos.x - imp.x, playerPos.z - imp.z) <= imp.radius + 0.45 &&
             Math.abs(playerPos.y - imp.y) < 4.0
           ) {
             cb.damagePlayer(impDmg, 'ranged');
             if (imp.stunSec > 0) cb.stunPlayer?.(imp.stunSec);
+          }
+          for (const rp of coopRole.remotePlayers) {
+            if (
+              rp.alive &&
+              !rp.downed &&
+              Math.hypot(rp.x - imp.x, rp.z - imp.z) <= imp.radius + 0.45 &&
+              Math.abs(rp.y - imp.y) < 4.0
+            ) {
+              cb.onCoopDamageRemotePlayer?.(
+                rp.playerId,
+                impDmg,
+                'ranged',
+                imp.stunSec > 0 ? imp.stunSec : undefined
+              );
+            }
           }
           for (const a of allies) {
             if (
@@ -4349,7 +4825,7 @@ export function createAdventureWorldLayer(
         for (const pr of events.projectiles) {
           const orig = new THREE.Vector3(pr.originX, pr.originY, pr.originZ);
           const vel = new THREE.Vector3(pr.dirX, pr.dirY, pr.dirZ).normalize().multiplyScalar(pr.speed);
-          cb.fireEnemyProjectile(orig, vel, Math.round(pr.damage * dmgMult));
+          emitEnemyProjectile(orig, vel, Math.round(pr.damage * dmgMult));
         }
 
         for (const sm of events.summons) {
@@ -4374,11 +4850,12 @@ export function createAdventureWorldLayer(
           }
         }
 
-        // Check expanding shockwave rings (fair jump/wing dodge when playerPos.y > ring.y + 1.45!)
+        // Check expanding shockwave rings (fair jump/wing dodge when y > ring.y + 1.45!)
         for (const sw of mb.runtime.shockwaves) {
           const swDmg = Math.round(sw.damage * dmgMult);
           const dP = Math.hypot(playerPos.x - sw.x, playerPos.z - sw.z);
           if (
+            !coopRole.localDowned &&
             !sw.hitTargetIds.has('__player__') &&
             Math.abs(dP - sw.currentRadius) < 1.35 &&
             playerPos.y < sw.y + 1.45
@@ -4386,6 +4863,23 @@ export function createAdventureWorldLayer(
             sw.hitTargetIds.add('__player__');
             cb.damagePlayer(swDmg, 'ranged');
             if (sw.stunSec > 0) cb.stunPlayer?.(sw.stunSec);
+          }
+          for (const rp of coopRole.remotePlayers) {
+            if (
+              rp.alive &&
+              !rp.downed &&
+              !sw.hitTargetIds.has(rp.playerId) &&
+              Math.abs(Math.hypot(rp.x - sw.x, rp.z - sw.z) - sw.currentRadius) < 1.35 &&
+              rp.y < sw.y + 1.45
+            ) {
+              sw.hitTargetIds.add(rp.playerId);
+              cb.onCoopDamageRemotePlayer?.(
+                rp.playerId,
+                swDmg,
+                'ranged',
+                sw.stunSec > 0 ? sw.stunSec : undefined
+              );
+            }
           }
           for (const a of allies) {
             if (
@@ -4404,12 +4898,25 @@ export function createAdventureWorldLayer(
 
         // Acid puddles tick damage on grounded targets
         for (const pd of mb.runtime.acidPuddles) {
-          if (
-            Math.hypot(playerPos.x - pd.x, playerPos.z - pd.z) <= pd.radius &&
-            playerPos.y < pd.y + 0.9 &&
-            Math.floor((elapsed + dt) * 2) !== Math.floor(elapsed * 2)
-          ) {
-            cb.damagePlayer(Math.max(4, Math.round(pd.damagePerSec * 0.5 * dmgMult)), 'ranged');
+          if (Math.floor((elapsed + dt) * 2) !== Math.floor(elapsed * 2)) {
+            const pDmg = Math.max(4, Math.round(pd.damagePerSec * 0.5 * dmgMult));
+            if (
+              !coopRole.localDowned &&
+              Math.hypot(playerPos.x - pd.x, playerPos.z - pd.z) <= pd.radius &&
+              playerPos.y < pd.y + 0.9
+            ) {
+              cb.damagePlayer(pDmg, 'ranged');
+            }
+            for (const rp of coopRole.remotePlayers) {
+              if (
+                rp.alive &&
+                !rp.downed &&
+                Math.hypot(rp.x - pd.x, rp.z - pd.z) <= pd.radius &&
+                rp.y < pd.y + 0.9
+              ) {
+                cb.onCoopDamageRemotePlayer?.(rp.playerId, pDmg, 'ranged');
+              }
+            }
           }
         }
 
@@ -4732,6 +5239,441 @@ export function createAdventureWorldLayer(
     },
 
     isObjectiveCompleted: () => objectiveCompleted,
+
+    setCoopRole(role) {
+      coopRole = role;
+      // Dynamically scale enemy & boss max HP (+45% per additional player) on host/solo while preserving HP ratio
+      if (!isCoopClient() && role.playerCount !== appliedCoopPlayerCount) {
+        appliedCoopPlayerCount = Math.max(1, Math.min(4, Math.floor(role.playerCount)));
+        for (const e of enemies) {
+          if (!e.alive) continue;
+          const next = rescaleCoopHealth(e.baseMaxHp, e.hp, e.maxHp, appliedCoopPlayerCount);
+          e.maxHp = next.maxHp;
+          e.hp = next.hp;
+        }
+        for (const mb of managedBosses) {
+          if (!mb.runtime.alive) continue;
+          const next = rescaleCoopHealth(
+            mb.baseMaxHp,
+            mb.runtime.hp,
+            mb.runtime.maxHp,
+            appliedCoopPlayerCount
+          );
+          mb.runtime.maxHp = next.maxHp;
+          mb.runtime.hp = next.hp;
+        }
+      }
+    },
+
+    exportWorldSnapshot(seq) {
+      const r2 = (n: number) => Math.round(n * 100) / 100;
+      const activatedIds: string[] = [];
+      for (const k of keyStates) {
+        if (k.activated) activatedIds.push(`key:${k.id}`);
+      }
+      for (const p of plates) {
+        if (p.activated) activatedIds.push(`plate:${p.id}`);
+      }
+      for (const a of lightAltars) {
+        if (a.lit) activatedIds.push(`altar:${a.spec.id}`);
+      }
+      for (const v of coolingValves) {
+        if (v.sealed) activatedIds.push(`valve:${v.spec.id}`);
+      }
+
+      const snapEnemies: MqttWorldEnemySnapshot[] = enemies.slice(0, 64).map((e) => ({
+        id: e.id,
+        x: r2(e.x),
+        y: r2(e.y),
+        z: r2(e.z),
+        rotY: r2(e.yaw),
+        hp: Math.round(e.hp),
+        maxHp: Math.round(e.maxHp),
+        alive: e.alive,
+        ...(e.alive
+          ? {
+              name: e.name,
+              scale: r2(e.scale),
+              visualKind: e.visualKind,
+              ...(e.isRanged ? { isRanged: true } : {}),
+              ...(e.isFlying ? { isFlying: true } : {}),
+              ...(e.isAquatic ? { isAquatic: true } : {}),
+              ...(e.isHealer ? { isHealer: true } : {}),
+              ...(e.isEliteAlpha || e.isRandomMiniBoss ? { isElite: true } : {}),
+            }
+          : {}),
+      }));
+
+      const snapBosses: MqttWorldBossSnapshot[] = managedBosses.map((mb) => ({
+        slotId: mb.slotId,
+        x: r2(mb.runtime.x),
+        y: r2(mb.runtime.y),
+        z: r2(mb.runtime.z),
+        rotY: r2(mb.runtime.yaw),
+        hp: Math.round(mb.runtime.hp),
+        maxHp: Math.round(mb.runtime.maxHp),
+        phase: mb.runtime.phase,
+        alive: mb.runtime.alive,
+        awakened: mb.awakened,
+        ...(mb.enrage.enraged ? { enraged: true } : {}),
+        ...(mb.runtime.meleeShieldActive ? { shieldActive: true } : {}),
+        ...(mb.vanishTimer > 0 ? { vanish: true } : {}),
+      }));
+
+      const snapStructures: MqttWorldStructureSnapshot[] = [
+        ...walls
+          .filter((w) => w.destructible)
+          .map((w) => ({
+            id: w.id,
+            kind: (w.isGate ? 'gate' : 'wall') as MqttWorldStructureSnapshot['kind'],
+            hp: Math.round(w.hp),
+            maxHp: Math.round(w.maxHp),
+            destroyed: w.destroyed,
+          })),
+        ...turrets.map((t) => ({
+          id: t.id,
+          kind: 'turret' as const,
+          hp: Math.round(t.hp),
+          maxHp: Math.round(t.maxHp),
+          destroyed: t.destroyed,
+        })),
+        ...shieldGenerators.map((g) => ({
+          id: g.id,
+          kind: 'generator' as const,
+          hp: Math.round(g.hp),
+          maxHp: Math.round(g.maxHp),
+          destroyed: g.destroyed,
+        })),
+      ];
+
+      const snapSafari: MqttWorldSafariTargetSnapshot[] | undefined =
+        safariList.length > 0
+          ? safariList.map((s) => ({
+              id: s.id,
+              x: r2(s.x),
+              z: r2(s.z),
+              rotY: r2(s.yaw),
+              hp: Math.round(s.hp),
+              maxHp: Math.round(s.maxHp),
+              dazed: s.dazed,
+              captured: s.captured,
+            }))
+          : undefined;
+
+      return {
+        seq,
+        objectiveCompleted,
+        kills,
+        relics: [...relics],
+        capturedCreatures: [...capturedCreatures],
+        planetConquered,
+        activatedIds,
+        ...(planet.risingLava ? { lavaElapsedSec: r2(lastHostElapsed) } : {}),
+        relicUnlocked,
+        bossesAwakened,
+        ...(planet.colosseumWaves ? { colosseumWave } : {}),
+        ...(safariWaveState
+          ? {
+              safariWaveNumber: safariWaveState.waveNumber,
+              safariNextWaveSec: Math.ceil(safariWaveState.nextWaveTimerSec),
+            }
+          : {}),
+        ...(snapSafari ? { safariTargets: snapSafari } : {}),
+        enemies: snapEnemies,
+        ...(snapBosses.length > 0 ? { bosses: snapBosses } : {}),
+        ...(snapStructures.length > 0 ? { structures: snapStructures } : {}),
+      };
+    },
+
+    applyWorldSnapshot(snap) {
+      if (!isCoopClient()) return;
+      if (lastSnapshotHostId !== snap.hostId) {
+        lastSnapshotHostId = snap.hostId;
+        lastAppliedSnapshotSeq = -1;
+      }
+      if (snap.seq <= lastAppliedSnapshotSeq) return;
+      lastAppliedSnapshotSeq = snap.seq;
+
+      kills = snap.kills;
+      if (snap.relics.length > 0) {
+        relics.length = 0;
+        relics.push(...snap.relics);
+      }
+      if (snap.capturedCreatures.length > 0) {
+        capturedCreatures.length = 0;
+        capturedCreatures.push(...snap.capturedCreatures);
+      }
+      if (snap.planetConquered && !planetConquered) {
+        planetConquered = true;
+        flagRig?.setConqueredColor(playerPrimaryColor);
+      }
+      if (snap.objectiveCompleted) {
+        objectiveCompleted = true;
+      }
+      if (typeof snap.relicUnlocked === 'boolean' && snap.relicUnlocked !== relicUnlocked) {
+        relicUnlocked = snap.relicUnlocked;
+        relicRig?.setUnlocked(relicUnlocked);
+      }
+      if (relics.length > 0 && effectiveRelicPos && !relicCollected) {
+        relicCollected = true;
+        relicRig?.setCollected(true);
+      }
+      if (typeof snap.lavaElapsedSec === 'number') {
+        syncedLavaElapsed = snap.lavaElapsedSec;
+      }
+      if (typeof snap.colosseumWave === 'number') {
+        colosseumWave = snap.colosseumWave;
+      }
+      if (safariWaveState && typeof snap.safariWaveNumber === 'number') {
+        safariWaveState.waveNumber = snap.safariWaveNumber;
+        if (typeof snap.safariNextWaveSec === 'number') {
+          safariWaveState.nextWaveTimerSec = snap.safariNextWaveSec;
+        }
+      }
+      if (snap.bossesAwakened && !bossesAwakened) {
+        awakenAllBosses('⚔ Босс пробудился! Приготовьтесь к бою!');
+      }
+
+      if (snap.activatedIds) {
+        const actSet = new Set(snap.activatedIds);
+        for (const k of keyStates) {
+          if (!k.activated && actSet.has(`key:${k.id}`)) {
+            k.activated = true;
+            collectedKeyIds.add(k.id);
+            k.rig.setActivated(true);
+          }
+        }
+        for (const p of plates) {
+          if (!p.activated && actSet.has(`plate:${p.id}`)) {
+            p.activated = true;
+            p.rig.setActivated(true);
+          }
+        }
+        for (const a of lightAltars) {
+          if (!a.lit && actSet.has(`altar:${a.spec.id}`)) {
+            a.lit = true;
+            a.light.intensity = 52;
+            a.crystalMat.color.set('#fef9c3');
+            a.crystalMat.emissive.set('#fbbf24');
+            a.crystalMat.emissiveIntensity = 2.4;
+            a.beaconMesh.visible = true;
+            a.haloMesh.visible = true;
+          }
+        }
+        for (const v of coolingValves) {
+          if (!v.sealed && actSet.has(`valve:${v.spec.id}`)) {
+            v.sealed = true;
+            v.progress = 1;
+            v.steamMesh.visible = false;
+            v.ringMat.color.set('#22d3ee');
+            v.ringMat.emissive.set('#06b6d4');
+            v.ringMat.emissiveIntensity = 1.6;
+          }
+        }
+      }
+
+      if (snap.structures) {
+        for (const st of snap.structures) {
+          if (st.kind === 'wall' || st.kind === 'gate') {
+            const w = walls.find((it) => it.id === st.id);
+            if (w) {
+              w.hp = st.hp;
+              w.maxHp = st.maxHp;
+              w.destroyed = st.destroyed;
+              if (w.mesh) w.mesh.visible = !st.destroyed;
+            }
+          } else if (st.kind === 'turret') {
+            const t = turrets.find((it) => it.id === st.id);
+            if (t) {
+              t.hp = st.hp;
+              t.maxHp = st.maxHp;
+              t.destroyed = st.destroyed;
+              t.rig.root.visible = !st.destroyed;
+            }
+          } else if (st.kind === 'generator') {
+            const g = shieldGenerators.find((it) => it.id === st.id);
+            if (g) {
+              g.hp = st.hp;
+              g.maxHp = st.maxHp;
+              g.destroyed = st.destroyed;
+              g.root.visible = !st.destroyed;
+              if (g.beamMesh) g.beamMesh.visible = !st.destroyed;
+            }
+          }
+        }
+        if (citadelBarrierMesh && !hasActiveShieldGenerators()) {
+          citadelBarrierMesh.visible = false;
+        }
+      }
+
+      if (snap.safariTargets) {
+        for (const sf of snap.safariTargets) {
+          const s = safariList.find((it) => it.id === sf.id);
+          if (!s) continue;
+          s.netX = sf.x;
+          s.netZ = sf.z;
+          s.netYaw = sf.rotY;
+          s.hp = sf.hp;
+          s.maxHp = sf.maxHp;
+          s.dazed = sf.dazed;
+          s.captured = sf.captured;
+          if (sf.captured) {
+            s.mesh.visible = false;
+            s.ringMesh.visible = false;
+          }
+        }
+      }
+
+      if (snap.enemies) {
+        const seenIds = new Set<string>();
+        for (const se of snap.enemies) {
+          seenIds.add(se.id);
+          let e = enemies.find((it) => it.id === se.id);
+          if (!e && se.alive) {
+            e = spawnEnemyRuntime({
+              id: se.id,
+              name: se.name || 'Враг волны',
+              visualKind: (se.visualKind as EnemyVisualKind | undefined) ?? undefined,
+              x: se.x,
+              y: se.y,
+              z: se.z,
+              hp: se.maxHp,
+              damage: Math.round(18 * diffMult),
+              speed: 5.5,
+              scale: se.scale ?? 1.15,
+              isRanged: Boolean(se.isRanged),
+              isFlying: Boolean(se.isFlying),
+              isAquatic: Boolean(se.isAquatic),
+              isHealer: Boolean(se.isHealer),
+              isEliteAlpha: Boolean(se.isElite),
+            });
+          }
+          if (!e) continue;
+          e.hp = se.hp;
+          e.maxHp = se.maxHp;
+          e.alive = se.alive;
+          e.netX = se.x;
+          e.netY = se.y;
+          e.netZ = se.z;
+          e.netYaw = se.rotY;
+          if (!se.alive) {
+            e.mesh.visible = false;
+            if (e.healBeamMesh) e.healBeamMesh.visible = false;
+          }
+        }
+        // Hide any stale client-only enemies absent from authoritative host snapshot
+        if (snap.enemies.length > 0) {
+          for (const e of enemies) {
+            if (!seenIds.has(e.id)) {
+              e.alive = false;
+              e.mesh.visible = false;
+              if (e.healBeamMesh) e.healBeamMesh.visible = false;
+            }
+          }
+        }
+      }
+
+      if (snap.bosses) {
+        for (const sb of snap.bosses) {
+          const mb = managedBosses.find((it) => it.slotId === sb.slotId);
+          if (!mb) continue;
+          mb.awakened = sb.awakened;
+          mb.runtime.alive = sb.alive;
+          mb.runtime.hp = sb.hp;
+          mb.runtime.maxHp = sb.maxHp;
+          mb.runtime.phase = sb.phase >= 3 ? 3 : sb.phase === 2 ? 2 : 1;
+          mb.runtime.meleeShieldActive = Boolean(sb.shieldActive);
+          mb.vanishTimer = sb.vanish ? 0.5 : 0;
+          mb.netX = sb.x;
+          mb.netY = sb.y;
+          mb.netZ = sb.z;
+          mb.netYaw = sb.rotY;
+          if (sb.enraged && !mb.enrage.enraged) {
+            mb.enrage = triggerBrotherhoodRage();
+            tintBossEnraged(mb.rig);
+          }
+          if (!sb.alive || !sb.awakened || sb.vanish) {
+            mb.rig.root.visible = false;
+            mb.shieldDome.visible = false;
+          }
+        }
+      }
+    },
+
+    applyRemoteHitEvent(ev) {
+      if (isCoopClient()) return false;
+      if (ev.type === 'enemy_hit') {
+        const safari = safariList.find((s) => s.id === ev.enemyId);
+        if (safari) return damageSafari(safari, ev.damage, true);
+        const enemy = enemies.find((e) => e.id === ev.enemyId);
+        if (enemy) return damageEnemy(enemy, ev.damage, ev.hitKind ?? 'melee', true);
+        return false;
+      }
+      if (ev.type === 'boss_hit') {
+        const mb = managedBosses.find((b) => b.slotId === ev.bossSlotId);
+        if (mb) return damageBoss(mb, ev.damage, ev.hitKind ?? 'melee', true);
+        return false;
+      }
+      if (ev.type === 'structure_hit') {
+        if (ev.targetKind === 'wall' || ev.targetKind === 'gate') {
+          const w = walls.find((it) => it.id === ev.targetId);
+          return w ? damageWall(w, ev.damage, true) : false;
+        }
+        if (ev.targetKind === 'turret') {
+          const t = turrets.find((it) => it.id === ev.targetId);
+          return t ? damageTurret(t, ev.damage, true) : false;
+        }
+        if (ev.targetKind === 'generator') {
+          const g = shieldGenerators.find((it) => it.id === ev.targetId);
+          return g ? damageGenerator(g, ev.damage, true) : false;
+        }
+      }
+      return false;
+    },
+
+    applyRemoteObjectiveAction(action, targetId, actorPos) {
+      if (isCoopClient()) return false;
+      switch (action) {
+        case 'activate_altar':
+          return activateLightAltarById(targetId);
+        case 'collect_key':
+          return activateKeyById(targetId);
+        case 'activate_plate':
+          return activatePuzzlePlateById(targetId);
+        case 'seal_valve':
+          return sealCoolingValveById(targetId);
+        case 'collect_relic':
+          return collectRelicAction();
+        case 'capture_safari':
+          return captureSafariById(
+            targetId,
+            new THREE.Vector3(actorPos?.x ?? effectivePlayerSpawn.x, 0, actorPos?.z ?? effectivePlayerSpawn.z)
+          );
+        case 'claim_flag':
+          checkBaseAssaultVictory();
+          return planetConquered;
+        default:
+          return false;
+      }
+    },
+
+    applySharedOutcome(outcome) {
+      if (outcome.relics.length > 0) {
+        relics.length = 0;
+        relics.push(...outcome.relics);
+      }
+      if (outcome.capturedCreatures.length > 0) {
+        capturedCreatures.length = 0;
+        capturedCreatures.push(...outcome.capturedCreatures);
+      }
+      if (outcome.planetConquered) {
+        planetConquered = true;
+        flagRig?.setConqueredColor(playerPrimaryColor);
+      }
+      if (outcome.status === 'victory') {
+        objectiveCompleted = true;
+      }
+    },
 
     buildResultPayload(status, survivingSquad) {
       const waveBonus = safariWaveState

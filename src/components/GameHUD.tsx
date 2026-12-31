@@ -153,8 +153,15 @@ export interface HudSnapshot {
       name: string;
       isHost: boolean;
       isLocal: boolean;
+      isDowned?: boolean;
     }>;
     chatMessages: MqttChatMessage[];
+  } | null;
+  isLocalDowned?: boolean;
+  reviveHud?: {
+    targetName: string;
+    progress: number;
+    inRange: boolean;
   } | null;
 }
 
@@ -190,6 +197,7 @@ export interface GameHUDProps {
   onToggleCombatStance: () => void;
   onIssueTacticalOrder: (kind: TacticalPingKind) => void;
   onEvacuateAdventure: (status?: 'victory' | 'evacuated') => void;
+  onAbandonDefeat?: () => void;
   onExitToPolygon?: () => void;
   onSendCoopChat: (text: string) => void;
   onTouchJoystick: (x: number, y: number) => void;
@@ -233,6 +241,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
   onToggleCombatStance,
   onIssueTacticalOrder,
   onEvacuateAdventure,
+  onAbandonDefeat,
   onExitToPolygon,
   onSendCoopChat,
   onTouchJoystick,
@@ -361,36 +370,107 @@ export const GameHUD: React.FC<GameHUDProps> = ({
         <div className="fixed inset-0 pointer-events-none z-15">
           {hud.coopMarkers.map((m) => {
             const allyPct = Math.max(0, Math.min(100, Math.round((m.hp / Math.max(1, m.maxHp)) * 100)));
+            const isDowned = Boolean(m.isDowned);
             if (m.onScreen) {
               return (
                 <div
                   key={m.playerId}
+                  data-testid={`coop-marker-${m.playerId}`}
                   className="absolute -translate-x-1/2 -translate-y-full flex flex-col items-center"
                   style={{ left: `${m.x}px`, top: `${m.y}px` }}
                 >
-                  <div className="rounded-lg px-2 py-0.5 border bg-[#071c23]/88 border-sky-400/55 text-sky-100 shadow-md text-[10px] font-bold whitespace-nowrap">
-                    {m.name}
+                  <div
+                    className={`rounded-lg px-2 py-0.5 border shadow-md text-[10px] font-bold whitespace-nowrap ${
+                      isDowned
+                        ? 'bg-rose-950/92 border-amber-400/80 text-amber-200 animate-pulse'
+                        : 'bg-[#071c23]/88 border-sky-400/55 text-sky-100'
+                    }`}
+                  >
+                    {isDowned ? `⚠ ${m.name} · РАНЕН` : m.name}
                   </div>
-                  <div className="mt-0.5 w-16 h-1.5 rounded-full bg-black/65 border border-white/15 overflow-hidden">
-                    <div className="h-full bg-sky-400" style={{ width: `${allyPct}%` }} />
-                  </div>
+                  {isDowned ? (
+                    <div className="mt-0.5 rounded bg-amber-950/90 border border-amber-400/60 px-1.5 py-0.2 text-[9px] font-bold text-amber-200 whitespace-nowrap">
+                      {m.distance <= 5 ? '[E] Поднять (1.5с)' : `${Math.round(m.distance)}м · нужна помощь`}
+                    </div>
+                  ) : (
+                    <div className="mt-0.5 w-16 h-1.5 rounded-full bg-black/65 border border-white/15 overflow-hidden">
+                      <div className="h-full bg-sky-400" style={{ width: `${allyPct}%` }} />
+                    </div>
+                  )}
                 </div>
               );
             }
             return (
               <div
                 key={m.playerId}
-                className="absolute -translate-x-1/2 -translate-y-1/2 flex items-center gap-1 rounded-lg bg-[#071c23]/92 border border-sky-400/65 px-1.5 py-0.5 text-[10px] font-bold text-sky-100 shadow-lg"
+                data-testid={`coop-marker-${m.playerId}`}
+                className={`absolute -translate-x-1/2 -translate-y-1/2 flex items-center gap-1 rounded-lg border px-1.5 py-0.5 text-[10px] font-bold shadow-lg ${
+                  isDowned
+                    ? 'bg-rose-950/94 border-amber-400/85 text-amber-200 animate-pulse'
+                    : 'bg-[#071c23]/92 border-sky-400/65 text-sky-100'
+                }`}
                 style={{ left: `${m.x}px`, top: `${m.y}px` }}
               >
-                <span className="inline-block text-sky-300" style={{ transform: `rotate(${m.angleDeg}deg)` }}>
+                <span
+                  className={`inline-block ${isDowned ? 'text-amber-300' : 'text-sky-300'}`}
+                  style={{ transform: `rotate(${m.angleDeg}deg)` }}
+                >
                   ➤
                 </span>
-                <span className="max-w-[72px] truncate">{m.name}</span>
-                <span className="font-mono-num text-[9px] text-sky-300/90">{Math.round(m.distance)}м</span>
+                <span className="max-w-[78px] truncate">
+                  {isDowned ? `⚠ ${m.name}` : m.name}
+                </span>
+                <span className={`font-mono-num text-[9px] ${isDowned ? 'text-amber-300' : 'text-sky-300/90'}`}>
+                  {Math.round(m.distance)}м
+                </span>
               </div>
             );
           })}
+        </div>
+      )}
+
+      {/* CO-OP TEAMMATE REVIVE HOLD PROGRESS BAR ([E] 1.5s) */}
+      {gameState === 'playing' && !modalOpen && hud.reviveHud && !hud.isLocalDowned && (
+        <div
+          data-testid="coop-revive-bar"
+          className="fixed bottom-[172px] left-1/2 -translate-x-1/2 z-30 pointer-events-none flex flex-col items-center gap-1.5 rounded-xl bg-[#071c23]/92 border border-emerald-400/65 px-4 py-2 shadow-xl backdrop-blur-sm"
+        >
+          <div className="text-[11px] font-bold text-emerald-200 whitespace-nowrap">
+            {hud.reviveHud.progress > 0.02
+              ? `Поднятие напарника: ${hud.reviveHud.targetName}…`
+              : `Удерживайте [E] (1.5с), чтобы поднять ${hud.reviveHud.targetName}`}
+          </div>
+          <div className="w-52 h-2 rounded-full bg-black/60 border border-white/15 overflow-hidden">
+            <div
+              className="h-full bg-gradient-to-r from-emerald-500 to-teal-300 transition-[width] duration-75"
+              style={{ width: `${Math.max(4, Math.round(hud.reviveHud.progress * 100))}%` }}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* CO-OP LOCAL DOWNED («РАНЕН») OVERLAY WITH ABANDON OPTION */}
+      {gameState === 'playing' && !modalOpen && hud.isLocalDowned && (
+        <div
+          data-testid="coop-downed-overlay"
+          className="fixed bottom-[132px] left-1/2 -translate-x-1/2 z-35 pointer-events-auto flex flex-col items-center gap-2 rounded-2xl bg-[#1f0a10]/94 border border-rose-400/75 px-5 py-3.5 text-center shadow-2xl backdrop-blur-sm max-w-[380px]"
+        >
+          <div className="text-xs font-extrabold uppercase tracking-wider text-amber-300">
+            ⚠ Вы ранены — движение и бой недоступны
+          </div>
+          <div className="text-[11px] text-rose-100/90 leading-snug">
+            Дождитесь напарника (удержание <span className="font-bold text-emerald-300">[E] 1.5с</span> поднимет вас с 40% HP) или покиньте бой.
+          </div>
+          {onAbandonDefeat && (
+            <button
+              type="button"
+              data-testid="coop-abandon-defeat-btn"
+              onClick={onAbandonDefeat}
+              className="mt-0.5 rounded-lg bg-rose-600/90 hover:bg-rose-500 border border-rose-300/60 px-3.5 py-1.5 text-[11px] font-bold text-white shadow cursor-pointer transition-colors"
+            >
+              Покинуть бой (поражение)
+            </button>
+          )}
         </div>
       )}
 
@@ -1122,18 +1202,29 @@ export const GameHUD: React.FC<GameHUDProps> = ({
               >
                 <span
                   className={`truncate ${
-                    member.isLocal ? 'font-bold text-white' : 'text-sky-100/90'
+                    member.isDowned
+                      ? 'font-bold text-amber-300'
+                      : member.isLocal
+                        ? 'font-bold text-white'
+                        : 'text-sky-100/90'
                   }`}
                 >
                   {member.name}
                   {member.isLocal ? ' (Вы)' : ''}
                 </span>
-                {member.isHost && (
-                  <span className="shrink-0 inline-flex items-center gap-0.5 rounded bg-amber-400/20 border border-amber-300/50 px-1 py-0.2 text-[8px] font-extrabold uppercase text-amber-200">
-                    <Crown className="w-2.5 h-2.5" />
-                    Хост
-                  </span>
-                )}
+                <div className="shrink-0 flex items-center gap-1">
+                  {member.isDowned && (
+                    <span className="inline-flex items-center rounded bg-rose-500/25 border border-rose-400/60 px-1 py-0.2 text-[8px] font-extrabold uppercase text-rose-200">
+                      Ранен
+                    </span>
+                  )}
+                  {member.isHost && (
+                    <span className="inline-flex items-center gap-0.5 rounded bg-amber-400/20 border border-amber-300/50 px-1 py-0.2 text-[8px] font-extrabold uppercase text-amber-200">
+                      <Crown className="w-2.5 h-2.5" />
+                      Хост
+                    </span>
+                  )}
+                </div>
               </div>
             ))}
           </div>

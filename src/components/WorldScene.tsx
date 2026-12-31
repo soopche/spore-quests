@@ -94,18 +94,30 @@ import {
 import { readTouchControlsEnabled, writeTouchControlsEnabled } from '../core/touchControlsPref';
 import { computeVisionProfile } from '../core/visionSystem';
 import {
+  COOP_SNAPSHOT_INTERVAL_MS,
+  MAX_REMOTE_SQUAD_RENDER,
+  REVIVE_INTERACT_RANGE,
+  areAllCoopPlayersDowned,
+  computeRevivedHp,
+  selectRemoteSquadUnits,
+  shouldEnterDownedState,
+  stepTeammateRevive,
+} from '../net/coopGameplay';
+import {
   MqttAnimMode,
   MqttMoveMode,
   MqttRoomClient,
   MqttRoomSnapshot,
   MqttSquadUnitState,
   MqttWorldEvent,
+  MqttWorldSnapshot,
   isValidTwoDigitRoomCode,
 } from '../net/mqttRoom';
 import {
   AdventureAllyTargetRef,
   AdventureHudSnapshot,
   AdventureWorldLayer,
+  CoopRemotePlayerTarget,
   createAdventureWorldLayer,
 } from '../three/adventureWorldLayer';
 import { soundEngine } from '../three/audio';
@@ -172,7 +184,7 @@ interface ActiveProjectile {
   vel: THREE.Vector3;
   gravity: number;
   damage: number;
-  owner: 'player' | 'ally' | 'enemy';
+  owner: 'player' | 'ally' | 'enemy' | 'remote_ally';
   life: number;
 }
 
@@ -183,6 +195,18 @@ interface FloatingDamageEntry {
   color: string;
   life: number;
   maxLife: number;
+}
+
+interface RemoteSquadActor {
+  id: string;
+  role: SquadClass;
+  isCommander: boolean;
+  rig: CreatureRig;
+  curPos: THREE.Vector3;
+  targetPos: THREE.Vector3;
+  curYaw: number;
+  targetYaw: number;
+  walkPhase: number;
 }
 
 interface RemotePeerActor {
@@ -198,6 +222,12 @@ interface RemotePeerActor {
   mode: MqttMoveMode;
   anim: MqttAnimMode;
   walkPhase: number;
+  downed: boolean;
+  attackAnimTimer: number;
+  slashArc: THREE.Mesh;
+  slashTimer: number;
+  downedRing: THREE.Mesh;
+  squadUnits: Map<string, RemoteSquadActor>;
 }
 
 export const WorldScene: React.FC<WorldSceneProps> = ({
@@ -303,6 +333,8 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
     floatingDamages: [],
     coopMarkers: [],
     coopRoom: null,
+    isLocalDowned: false,
+    reviveHud: null,
   }));
 
   const saveRef = useRef(save);
@@ -342,6 +374,7 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
     touchToggleAim: () => void;
     touchJump: () => void;
     evacuate: (status?: AdventureResultStatus) => void;
+    abandonDefeat: () => void;
     sendCoopChat: (text: string) => void;
     applyGraphics: (next: GraphicsSettings) => void;
   }>({
@@ -360,6 +393,7 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
     touchToggleAim: () => {},
     touchJump: () => {},
     evacuate: () => {},
+    abandonDefeat: () => {},
     sendCoopChat: () => {},
     applyGraphics: () => {},
   });
@@ -649,21 +683,46 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
     landingRing.visible = false;
     scene.add(landingRing);
 
-    // Projectiles pool
+    // Projectiles pool & shared co-op visual meshes (zero PointLights for 60 FPS)
     const projectiles: ActiveProjectile[] = [];
     const projGeo = new THREE.SphereGeometry(0.22, 8, 6);
     const projPlayerMat = new THREE.MeshBasicMaterial({ color: '#38bdf8' });
     const projAllyMat = new THREE.MeshBasicMaterial({ color: '#34d399' });
     const projEnemyMat = new THREE.MeshBasicMaterial({ color: '#fb7185' });
 
+    const remoteSlashGeo = new THREE.RingGeometry(0.95, 1.9, 14, 1, -Math.PI * 0.42, Math.PI * 0.84);
+    remoteSlashGeo.rotateX(-Math.PI / 2);
+    const remoteSlashMat = new THREE.MeshBasicMaterial({
+      color: '#38bdf8',
+      transparent: true,
+      opacity: 0.72,
+      side: THREE.DoubleSide,
+    });
+    const downedBeaconGeo = new THREE.RingGeometry(0.95, 1.38, 22);
+    downedBeaconGeo.rotateX(-Math.PI / 2);
+    const downedBeaconMat = new THREE.MeshBasicMaterial({
+      color: '#f59e0b',
+      transparent: true,
+      opacity: 0.8,
+      side: THREE.DoubleSide,
+    });
+    const localDownedRing = new THREE.Mesh(downedBeaconGeo, downedBeaconMat);
+    localDownedRing.visible = false;
+    scene.add(localDownedRing);
+
     const fireProjectile = (
       origin: THREE.Vector3,
       vel: THREE.Vector3,
       damage: number,
-      owner: 'player' | 'ally' | 'enemy',
+      owner: 'player' | 'ally' | 'enemy' | 'remote_ally',
       gravity = 0
     ) => {
-      const mat = owner === 'player' ? projPlayerMat : owner === 'ally' ? projAllyMat : projEnemyMat;
+      const mat =
+        owner === 'player'
+          ? projPlayerMat
+          : owner === 'ally' || owner === 'remote_ally'
+            ? projAllyMat
+            : projEnemyMat;
       const mesh = new THREE.Mesh(projGeo, mat);
       mesh.position.copy(origin);
       scene.add(mesh);
@@ -821,6 +880,70 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
       setAdventureOutcome(payload);
     };
 
+    // Co-op Downed / Revive / Host Snapshot State
+    let localDowned = false;
+    let reviveTargetId: string | null = null;
+    let reviveProgress = 0;
+    let reviveHudState: { targetName: string; progress: number; inRange: boolean } | null = null;
+    let worldSnapSeq = 0;
+    let lastWorldSnapSentAt = 0;
+    let forceWorldSnapPush = false;
+    let coopOutcomeBroadcasted = false;
+    const remotePeers = new Map<string, RemotePeerActor>();
+
+    const getRemotePeerVitals = () =>
+      Array.from(remotePeers.values()).map((rp) => ({
+        id: rp.playerId,
+        hp: rp.hp,
+        downed: rp.downed,
+      }));
+
+    const broadcastSharedOutcome = (
+      status: 'victory' | 'defeat',
+      summary?: { relics: string[]; capturedCreatures: string[]; planetConquered: boolean }
+    ) => {
+      if (!mqttClient || !isCoopActiveRef.current || coopOutcomeBroadcasted) return;
+      coopOutcomeBroadcasted = true;
+      mqttClient.publishEvent({
+        type: 'quest_outcome',
+        fromId: mqttClient.playerId,
+        status,
+        relics: status === 'victory' ? (summary?.relics ?? []) : [],
+        capturedCreatures: status === 'victory' ? (summary?.capturedCreatures ?? []) : [],
+        planetConquered: status === 'victory' ? Boolean(summary?.planetConquered) : false,
+        ts: Date.now(),
+      });
+    };
+
+    const handleLocalFatalDamage = () => {
+      if (adventureOutcomeRef.current) return;
+      if (shouldEnterDownedState(isCoopActiveRef.current, getRemotePeerVitals())) {
+        if (localDowned) return;
+        localDowned = true;
+        state.needs.hp = 0;
+        isAimingRanged = false;
+        state.isGuarding = false;
+        state.cursorFree = true;
+        if (document.pointerLockElement) {
+          document.exitPointerLock?.();
+        }
+        mqttClient?.publishEvent({
+          type: 'player_downed',
+          fromId: mqttClient.playerId,
+          x: Math.round(playerPos.x * 10) / 10,
+          y: Math.round(playerPos.y * 10) / 10,
+          z: Math.round(playerPos.z * 10) / 10,
+          ts: Date.now(),
+        });
+        showToast('⚠ Вы ранены! Ждите помощи напарника ([E] 1.5с) или покиньте бой.', 4.0);
+        return;
+      }
+      if (isCoopActiveRef.current && (mqttSnapshotRef.current?.isHost ?? false)) {
+        broadcastSharedOutcome('defeat');
+      }
+      triggerAdventureOutcome('defeat');
+    };
+
     const damageAlly = (ally: AllyActor, rawDamage: number) => {
       if (!ally.alive || adventureOutcomeRef.current) return;
       const stats = computeAllyStats(ally.role, ally.level, state.eraIndex, {
@@ -841,7 +964,7 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
     };
 
     const damagePlayer = (rawDamage: number, attackKind: 'melee' | 'ranged' | 'boss_heavy' = 'melee') => {
-      if (adventureOutcomeRef.current || state.needs.hp <= 0) return;
+      if (adventureOutcomeRef.current || localDowned || state.needs.hp <= 0) return;
       const guarded = computeGuardedIncomingDamage(rawDamage, {
         blockReduction: metricsRef.current.derived.blockReduction,
         isGuarding: state.isGuarding,
@@ -864,7 +987,7 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
       spawnParticles(playerPos.clone().add(new THREE.Vector3(0, 1.1, 0)), 10, '#fb7185', 4.2, 0.85);
 
       if (state.needs.hp <= 0) {
-        triggerAdventureOutcome('defeat');
+        handleLocalFatalDamage();
       }
     };
 
@@ -891,7 +1014,7 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
           state.hitmarkerTimer = 0.22;
         },
         stunPlayer: (durationSec) => {
-          if (state.isGuarding || state.playerStunImmunityTimer > 0) return;
+          if (localDowned || state.isGuarding || state.playerStunImmunityTimer > 0) return;
           const dur = Math.max(0.4, Math.min(2.2, durationSec));
           state.playerStunTimer = Math.max(state.playerStunTimer, dur);
           state.playerStunImmunityTimer = dur + 1.6;
@@ -917,17 +1040,104 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
           flightExhausted = false;
         },
         onPullPlayer: (pullX, pullZ) => {
+          if (localDowned) return;
           playerPos.x += pullX;
           playerPos.z += pullZ;
         },
         onPoisonPlayer: (durationSec, dps) => {
-          if (state.isGuarding) return;
+          if (localDowned || state.isGuarding) return;
           poisonState = applyPoisonEffect(poisonState, durationSec, dps);
           state.playerPoisonTimer = poisonState.remainingSec;
           showToast('☠ Вы отравлены ядом! Используйте еду [C] для лечения!', 2.6);
         },
         onMiniBossKilled: () => {
           miniBossBonusPoints += 45;
+        },
+        onCoopHostileHit: (hit) => {
+          if (!mqttClient) return;
+          if (hit.kind === 'boss') {
+            mqttClient.publishEvent({
+              type: 'boss_hit',
+              fromId: mqttClient.playerId,
+              bossSlotId: hit.id,
+              damage: Math.round(hit.damage),
+              hitKind: hit.hitKind,
+              ts: Date.now(),
+            });
+          } else if (
+            hit.kind === 'wall' ||
+            hit.kind === 'gate' ||
+            hit.kind === 'turret' ||
+            hit.kind === 'generator'
+          ) {
+            mqttClient.publishEvent({
+              type: 'structure_hit',
+              fromId: mqttClient.playerId,
+              targetId: hit.id,
+              targetKind: hit.kind,
+              damage: Math.round(hit.damage),
+              ts: Date.now(),
+            });
+          } else {
+            mqttClient.publishEvent({
+              type: 'enemy_hit',
+              fromId: mqttClient.playerId,
+              enemyId: hit.id,
+              damage: Math.round(hit.damage),
+              hitKind: hit.hitKind,
+              ts: Date.now(),
+            });
+          }
+        },
+        onCoopObjectiveAction: (action, targetId) => {
+          if (!mqttClient) return;
+          mqttClient.publishEvent({
+            type: 'objective_action',
+            fromId: mqttClient.playerId,
+            action,
+            targetId,
+            ts: Date.now(),
+          });
+        },
+        onCoopDamageRemotePlayer: (playerId, damage, attackKind, stunSec, poisonSec) => {
+          if (!mqttClient) return;
+          mqttClient.publishEvent({
+            type: 'player_hit',
+            fromId: mqttClient.playerId,
+            targetPlayerId: playerId,
+            damage: Math.round(damage),
+            attackKind,
+            ...(stunSec && stunSec > 0 ? { stunSec } : {}),
+            ...(poisonSec && poisonSec > 0 ? { poisonSec } : {}),
+            ts: Date.now(),
+          });
+        },
+        onCoopEnemyProjectile: (origin, vel, damage) => {
+          if (!mqttClient) return;
+          mqttClient.publishEvent({
+            type: 'enemy_projectile',
+            fromId: mqttClient.playerId,
+            ox: Math.round(origin.x * 10) / 10,
+            oy: Math.round(origin.y * 10) / 10,
+            oz: Math.round(origin.z * 10) / 10,
+            vx: Math.round(vel.x * 10) / 10,
+            vy: Math.round(vel.y * 10) / 10,
+            vz: Math.round(vel.z * 10) / 10,
+            damage: Math.round(damage),
+            gravity: 0,
+            ts: Date.now(),
+          });
+        },
+        onObjectiveCompleted: (summary) => {
+          if (
+            isCoopActiveRef.current &&
+            mqttClient &&
+            (mqttSnapshotRef.current?.isHost ?? false) &&
+            !adventureOutcomeRef.current
+          ) {
+            broadcastSharedOutcome('victory', summary);
+            triggerAdventureOutcome('victory');
+          }
         },
       },
       planetClearCount
@@ -936,9 +1146,32 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
     const sampleGroundY = (x: number, z: number, refY?: number) =>
       adventureLayer ? adventureLayer.getGroundHeightAt(x, z, refY) : 0;
 
-    // Position Hero, Camera, and Squad at the planet's spawn pad
+    // Position Hero, Camera, and Squad at the planet's spawn pad (with neat lateral spread in co-op)
     const effSpawn = adventureLayer.effectivePlayerSpawn;
-    playerPos.set(effSpawn.x, sampleGroundY(effSpawn.x, effSpawn.z, effSpawn.y), effSpawn.z);
+    let spawnX = effSpawn.x;
+    let spawnZ = effSpawn.z;
+    if (mqttClient) {
+      let idHash = 0;
+      for (let i = 0; i < mqttClient.playerId.length; i++) {
+        idHash = ((idHash * 31) + mqttClient.playerId.charCodeAt(i)) | 0;
+      }
+      const slot = mqttClient.preferHost ? 0 : 1 + (Math.abs(idHash) % 3);
+      const lateralOffsets = [0, 2.5, -2.5, 4.4];
+      const lateral = lateralOffsets[slot] ?? 0;
+      if (lateral !== 0) {
+        const rightAngle = effSpawn.yaw + Math.PI * 0.5;
+        const candX = effSpawn.x + Math.sin(rightAngle) * lateral;
+        const candZ = effSpawn.z + Math.cos(rightAngle) * lateral;
+        const wCheck = adventureLayer.resolveWallCollision(candX, candZ, effSpawn.y, 0.9);
+        const candY = sampleGroundY(wCheck.x, wCheck.z, effSpawn.y);
+        const safeSky = !adventurePlanet.isSkyWorld || candY > (adventurePlanet.voidFloorY ?? -14) + 6.0;
+        if (safeSky && Math.abs(candY - effSpawn.y) < 2.2) {
+          spawnX = wCheck.x;
+          spawnZ = wCheck.z;
+        }
+      }
+    }
+    playerPos.set(spawnX, sampleGroundY(spawnX, spawnZ, effSpawn.y), spawnZ);
     const lastSafeIslandPos = playerPos.clone();
     let oxygenState = createInitialOxygenState();
     let oxygenSuffocationAccum = 0;
@@ -967,27 +1200,42 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
       al.rig.root.position.copy(al.pos);
     });
 
-    // Co-op Remote Players (only when mission.room is active)
-    const remotePeers = new Map<string, RemotePeerActor>();
+    // Co-op Remote Players & Capped Remote Squads (max 3 fighters per teammate, 60 FPS)
+    const disposeRemotePeer = (entry: RemotePeerActor) => {
+      scene.remove(entry.rig.root);
+      scene.remove(entry.slashArc);
+      scene.remove(entry.downedRing);
+      entry.rig.dispose();
+      for (const sq of entry.squadUnits.values()) {
+        scene.remove(sq.rig.root);
+        sq.rig.dispose();
+      }
+      entry.squadUnits.clear();
+    };
+
     const syncRemotePeersFromSnapshot = (snap: MqttRoomSnapshot | null) => {
       if (!snap) return;
       const seen = new Set<string>();
       for (const peer of snap.peers) {
         seen.add(peer.playerId);
         let entry = remotePeers.get(peer.playerId);
+        const peerParts = peer.meta.parts.length > 0 ? peer.meta.parts : saveRef.current.parts;
         if (!entry) {
-          const rig = buildCreatureRig(
-            peer.meta.palette,
-            peer.meta.parts.length > 0 ? peer.meta.parts : saveRef.current.parts,
-            {
-              posture: peer.meta.posture,
-              bodyPose: peer.meta.bodyPose,
-              meleeWeaponId: peer.meta.meleeWeaponId,
-              rangedWeaponId: peer.meta.rangedWeaponId,
-              includeContactShadow: true,
-            }
-          );
+          const rig = buildCreatureRig(peer.meta.palette, peerParts, {
+            posture: peer.meta.posture,
+            bodyPose: peer.meta.bodyPose,
+            meleeWeaponId: peer.meta.meleeWeaponId,
+            rangedWeaponId: peer.meta.rangedWeaponId,
+            includeContactShadow: true,
+          });
           scene.add(rig.root);
+          const slashArc = new THREE.Mesh(remoteSlashGeo, remoteSlashMat);
+          slashArc.visible = false;
+          scene.add(slashArc);
+          const downedRing = new THREE.Mesh(downedBeaconGeo, downedBeaconMat);
+          downedRing.visible = false;
+          scene.add(downedRing);
+
           const initPos = peer.state
             ? new THREE.Vector3(peer.state.x, peer.state.y, peer.state.z)
             : playerPos.clone().add(new THREE.Vector3(3, 0, 3));
@@ -1005,6 +1253,12 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
             mode: peer.state?.mode ?? 'walk',
             anim: peer.state?.anim ?? 'idle',
             walkPhase: 0,
+            downed: Boolean(peer.state?.downed || (peer.state && peer.state.hp <= 0)),
+            attackAnimTimer: 0,
+            slashArc,
+            slashTimer: 0,
+            downedRing,
+            squadUnits: new Map<string, RemoteSquadActor>(),
           };
           remotePeers.set(peer.playerId, entry);
         }
@@ -1015,12 +1269,67 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
           entry.maxHp = peer.state.maxHp;
           entry.mode = peer.state.mode;
           entry.anim = peer.state.anim;
+          entry.downed = Boolean(peer.state.downed || peer.state.hp <= 0);
+
+          // Sync up to 3 alive squad fighters per remote teammate
+          const selectedSquad = selectRemoteSquadUnits(
+            peer.state.squad?.filter((u) => u.alive !== false),
+            MAX_REMOTE_SQUAD_RENDER
+          );
+          const seenSq = new Set<string>();
+          for (const su of selectedSquad) {
+            seenSq.add(su.id);
+            const role: SquadClass = (su.role as SquadClass) || 'warrior';
+            const isCmd = Boolean(su.isCmd);
+            let unit = entry.squadUnits.get(su.id);
+            const mult = getSquadClassMultipliers(role);
+            const groundH = sampleGroundY(su.x, su.z, entry.targetPos.y);
+            const unitY = groundH + (mult.isFlying ? mult.flightAltitude : 0);
+            if (!unit) {
+              const sqPalette = {
+                ...peer.meta.palette,
+                primary: su.color || peer.meta.palette.primary,
+              };
+              const sqRig = buildCreatureRig(sqPalette, peerParts, {
+                posture: peer.meta.posture,
+                squadRole: role,
+                eraGearIndex: su.tier ?? 1,
+                factionBannerColor: su.color,
+                includeContactShadow: false,
+              });
+              sqRig.root.scale.setScalar(getSquadClassScale(role, isCmd));
+              const initU = new THREE.Vector3(su.x, unitY, su.z);
+              sqRig.root.position.copy(initU);
+              scene.add(sqRig.root);
+              unit = {
+                id: su.id,
+                role,
+                isCommander: isCmd,
+                rig: sqRig,
+                curPos: initU.clone(),
+                targetPos: initU.clone(),
+                curYaw: su.yaw,
+                targetYaw: su.yaw,
+                walkPhase: Math.random() * Math.PI * 2,
+              };
+              entry.squadUnits.set(su.id, unit);
+            } else {
+              unit.targetPos.set(su.x, unitY, su.z);
+              unit.targetYaw = su.yaw;
+            }
+          }
+          for (const [sqId, sqUnit] of entry.squadUnits.entries()) {
+            if (!seenSq.has(sqId)) {
+              scene.remove(sqUnit.rig.root);
+              sqUnit.rig.dispose();
+              entry.squadUnits.delete(sqId);
+            }
+          }
         }
       }
       for (const [id, entry] of remotePeers.entries()) {
         if (!seen.has(id)) {
-          scene.remove(entry.rig.root);
-          entry.rig.dispose();
+          disposeRemotePeer(entry);
           remotePeers.delete(id);
         }
       }
@@ -1085,7 +1394,7 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
     };
 
     const triggerGuard = () => {
-      if (gameStateRef.current !== 'playing' || adventureOutcomeRef.current) return;
+      if (gameStateRef.current !== 'playing' || adventureOutcomeRef.current || localDowned) return;
       const res = activateGuardShield(state.guardShield);
       state.guardShield = res.state;
       if (res.activated) {
@@ -1097,7 +1406,7 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
     };
 
     const consumeHealingRation = () => {
-      if (gameStateRef.current !== 'playing' || adventureOutcomeRef.current) return;
+      if (gameStateRef.current !== 'playing' || adventureOutcomeRef.current || localDowned) return;
       const maxHp = metricsRef.current.derived.maxHp;
       const res = tryConsumeHealingRation(rationState, state.needs.hp, maxHp);
       rationState = res.next;
@@ -1119,6 +1428,7 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
       if (
         gameStateRef.current !== 'playing' ||
         adventureOutcomeRef.current ||
+        localDowned ||
         state.playerStunTimer > 0
       ) {
         return;
@@ -1174,6 +1484,7 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
       if (
         gameStateRef.current !== 'playing' ||
         adventureOutcomeRef.current ||
+        localDowned ||
         state.playerStunTimer > 0
       ) {
         return;
@@ -1252,10 +1563,22 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
     };
 
     const performInteract = () => {
-      if (gameStateRef.current !== 'playing' || adventureOutcomeRef.current) return;
+      if (gameStateRef.current !== 'playing' || adventureOutcomeRef.current || localDowned) return;
       if (adventureLayer) {
         const res = adventureLayer.tryInteract(playerPos);
         if (res.evacuateStatus) {
+          if (
+            res.evacuateStatus === 'victory' &&
+            isCoopActiveRef.current &&
+            (mqttSnapshotRef.current?.isHost ?? false)
+          ) {
+            const hudNow = adventureLayer.getHudSnapshot(playerPos, playerYaw);
+            broadcastSharedOutcome('victory', {
+              relics: hudNow.relics,
+              capturedCreatures: hudNow.capturedCreatures,
+              planetConquered: hudNow.planetConquered,
+            });
+          }
           triggerAdventureOutcome(res.evacuateStatus);
         }
       }
@@ -1351,6 +1674,10 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
         jumpBuffer = 0.14;
       },
       evacuate: (status) => triggerAdventureOutcome(status),
+      abandonDefeat: () => {
+        if (adventureOutcomeRef.current) return;
+        triggerAdventureOutcome('defeat');
+      },
       sendCoopChat: (text) => mqttClient?.sendChat(text),
       applyGraphics: (next) => {
         activeGfx = next;
@@ -1389,7 +1716,7 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
         return;
       }
 
-      if (gameStateRef.current !== 'playing' || adventureOutcomeRef.current) return;
+      if (gameStateRef.current !== 'playing' || adventureOutcomeRef.current || localDowned) return;
 
       const isNewPress = !keys.has(code);
       keys.add(code);
@@ -1543,10 +1870,11 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
 
       // In co-op mode, simulation NEVER pauses when Esc menu or hint modals are open
       const simPaused = !isCoopActiveRef.current && gameStateRef.current === 'paused';
-      const allowLocalControls = gameStateRef.current === 'playing' && !adventureOutcomeRef.current;
+      const allowLocalControls =
+        gameStateRef.current === 'playing' && !adventureOutcomeRef.current && !localDowned;
 
       // Hero-only gradual healing ration HoT tick
-      if (!simPaused && !adventureOutcomeRef.current && rationState.activeTimer > 0) {
+      if (!simPaused && !adventureOutcomeRef.current && !localDowned && rationState.activeTimer > 0) {
         const healStep = stepHealingRation(rationState, dt);
         rationState = healStep.next;
         if (healStep.healAmount > 0 && state.needs.hp > 0) {
@@ -1560,7 +1888,7 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
       }
 
       // Venom DoT tick (spiders / venomous serpents)
-      if (poisonState.remainingSec > 0 && !simPaused && !adventureOutcomeRef.current) {
+      if (poisonState.remainingSec > 0 && !simPaused && !adventureOutcomeRef.current && !localDowned) {
         const pStep = stepPoisonEffect(poisonState, dt);
         poisonState = pStep.next;
         state.playerPoisonTimer = poisonState.remainingSec;
@@ -1572,7 +1900,7 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
           spawnFloatingDamage(playerPos, `-${tickDmg} (яд)`, '#a3e635');
           spawnParticles(playerPos.clone().add(new THREE.Vector3(0, 1.1, 0)), 6, '#84cc16', 2.8, 0.55);
           if (state.needs.hp <= 0) {
-            triggerAdventureOutcome('defeat');
+            handleLocalFatalDamage();
           }
         }
       } else {
@@ -1873,7 +2201,7 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
             3.0
           );
           if (state.needs.hp <= 0) {
-            triggerAdventureOutcome('defeat');
+            handleLocalFatalDamage();
           }
         }
       }
@@ -2038,24 +2366,36 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
       const targetTurnBank = THREE.MathUtils.clamp((yawDeltaBank / Math.max(0.016, dt)) * 0.24, -1, 1);
       playerTurnBank = THREE.MathUtils.lerp(playerTurnBank, targetTurnBank, 1 - Math.exp(-10 * dt));
 
+      playerRig.root.rotation.z = THREE.MathUtils.lerp(
+        playerRig.root.rotation.z,
+        localDowned ? 1.32 : 0,
+        1 - Math.exp(-10 * dt)
+      );
+      localDownedRing.visible = localDowned;
+      if (localDowned) {
+        localDownedRing.position.set(playerPos.x, playerPos.y + 0.14, playerPos.z);
+        const pulse = 1 + Math.sin(elapsed * 6.5) * 0.12;
+        localDownedRing.scale.setScalar(pulse);
+      }
+
       playerRig.update({
-        moveSpeed: horizSpeed,
+        moveSpeed: localDowned ? 0 : horizSpeed,
         walkPhase: playerWalkPhase,
-        isSwimming: inWater,
+        isSwimming: inWater && !localDowned,
         isGrounded,
-        isGliding: isGlidingActive,
-        isFlying: isFlyingActive,
-        isHovering: isHoveringActive,
-        attackProgress: attackAnim > 0 ? 1 - attackAnim : 0,
+        isGliding: isGlidingActive && !localDowned,
+        isFlying: isFlyingActive && !localDowned,
+        isHovering: isHoveringActive && !localDowned,
+        attackProgress: !localDowned && attackAnim > 0 ? 1 - attackAnim : 0,
         comboStep,
-        isGuarding: state.isGuarding,
-        turnBank: playerTurnBank,
+        isGuarding: state.isGuarding && !localDowned,
+        turnBank: localDowned ? 0 : playerTurnBank,
         hitFlash: playerHitFlash,
         squashY: playerSquashY,
         time: elapsed,
         equippedMeleeWeapon: state.skills.melee.equippedWeaponId,
         equippedRangedWeapon: state.skills.ranged.equippedWeaponId,
-        isAimingRanged,
+        isAimingRanged: isAimingRanged && !localDowned,
         rangedRecoil,
       });
 
@@ -2414,6 +2754,27 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
 
       // 4. UPDATE ADVENTURE PLANET WORLD LAYER (Boss phases, Hazards, Waves, Puzzles, Traps, Turrets)
       if (adventureLayer) {
+        const snapNow = mqttSnapshotRef.current;
+        const coopRemoteTargets: CoopRemotePlayerTarget[] = [];
+        for (const rp of remotePeers.values()) {
+          coopRemoteTargets.push({
+            playerId: rp.playerId,
+            x: rp.curPos.x,
+            y: rp.curPos.y,
+            z: rp.curPos.z,
+            rotY: rp.curYaw,
+            alive: rp.hp > 0 && !rp.downed,
+            downed: rp.downed,
+          });
+        }
+        adventureLayer.setCoopRole({
+          enabled: Boolean(mqttClient),
+          isHost: mqttClient ? (snapNow?.isHost ?? true) : true,
+          playerCount: mqttClient ? Math.max(1, snapNow?.playerCount ?? 1) : 1,
+          localDowned,
+          remotePlayers: coopRemoteTargets,
+        });
+
         const allyRefs: AdventureAllyTargetRef[] = allies
           .filter((a) => a.alive && a.hp > 0)
           .map((a) => ({
@@ -2432,22 +2793,25 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
           playerYaw,
           allyRefs,
           vision.effectiveRangeMeters,
-          keys.has('KeyE'),
+          keys.has('KeyE') && !localDowned,
           m.derived.sprintSpeed
         );
       }
 
-      // 5. CO-OP REMOTE PLAYERS SYNC (when mission.room is active)
+      // 5. CO-OP REMOTE PLAYERS, CAPPED REMOTE SQUADS, REVIVE & HOST SNAPSHOT SYNC
+      reviveHudState = null;
       if (mqttClient) {
         const moveMode: MqttMoveMode = isFlyingActive || isGlidingActive ? 'fly' : 'walk';
         const animMode: MqttAnimMode =
-          attackAnim > 0.1
-            ? 'melee'
-            : isAimingRanged || rangedRecoil > 0.15
-              ? 'range'
-              : horizSpeed > 0.4
-                ? 'move'
-                : 'idle';
+          localDowned
+            ? 'idle'
+            : attackAnim > 0.1
+              ? 'melee'
+              : isAimingRanged || rangedRecoil > 0.15
+                ? 'range'
+                : horizSpeed > 0.4
+                  ? 'move'
+                  : 'idle';
         const squadPayload: MqttSquadUnitState[] = aliveAllies.slice(0, 10).map((a) => ({
           id: a.id,
           role: a.role,
@@ -2471,9 +2835,13 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
           era: state.eraIndex,
           mode: moveMode,
           anim: animMode,
+          downed: localDowned || undefined,
           squad: squadPayload,
         });
         syncRemotePeersFromSnapshot(mqttSnapshotRef.current);
+
+        let nearestDownedPeer: RemotePeerActor | null = null;
+        let nearestDownedDist = REVIVE_INTERACT_RANGE;
         for (const rp of remotePeers.values()) {
           const prevX = rp.curPos.x;
           const prevZ = rp.curPos.z;
@@ -2483,23 +2851,153 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
           while (yDiff < -Math.PI) yDiff += Math.PI * 2;
           rp.curYaw += yDiff * (1 - Math.exp(-12 * dt));
           const spd = Math.hypot(rp.curPos.x - prevX, rp.curPos.z - prevZ) / Math.max(0.016, dt);
-          if (spd > 0.3) rp.walkPhase += spd * dt * 2.0;
+          if (spd > 0.3 && !rp.downed) rp.walkPhase += spd * dt * 2.0;
+
+          rp.attackAnimTimer = Math.max(0, rp.attackAnimTimer - dt);
+          rp.slashTimer = Math.max(0, rp.slashTimer - dt);
+          rp.slashArc.visible = rp.slashTimer > 0 && !rp.downed;
+          if (rp.slashArc.visible) {
+            rp.slashArc.position.set(rp.curPos.x, rp.curPos.y + 1.05, rp.curPos.z);
+            rp.slashArc.rotation.y = rp.curYaw;
+          }
+
+          rp.downedRing.visible = rp.downed;
+          if (rp.downed) {
+            rp.downedRing.position.set(rp.curPos.x, rp.curPos.y + 0.14, rp.curPos.z);
+            rp.downedRing.scale.setScalar(1 + Math.sin(elapsed * 6.5) * 0.12);
+            const dPeer = rp.curPos.distanceTo(playerPos);
+            if (dPeer <= nearestDownedDist) {
+              nearestDownedDist = dPeer;
+              nearestDownedPeer = rp;
+            }
+          }
+
           rp.rig.root.position.copy(rp.curPos);
           rp.rig.root.rotation.y = rp.curYaw;
+          rp.rig.root.rotation.z = THREE.MathUtils.lerp(
+            rp.rig.root.rotation.z,
+            rp.downed ? 1.32 : 0,
+            1 - Math.exp(-10 * dt)
+          );
           rp.rig.update({
-            moveSpeed: spd,
+            moveSpeed: rp.downed ? 0 : spd,
             walkPhase: rp.walkPhase,
             isSwimming: false,
             isGrounded: rp.mode !== 'fly',
             isGliding: false,
-            isFlying: rp.mode === 'fly',
+            isFlying: rp.mode === 'fly' && !rp.downed,
             isHovering: false,
-            attackProgress: rp.anim === 'melee' ? 0.5 : 0,
+            attackProgress: rp.downed
+              ? 0
+              : rp.attackAnimTimer > 0
+                ? 1 - rp.attackAnimTimer / 0.42
+                : rp.anim === 'melee'
+                  ? 0.5
+                  : 0,
             hitFlash: 0,
             squashY: 1,
             time: elapsed,
-            isAimingRanged: rp.anim === 'range',
+            isAimingRanged: rp.anim === 'range' && !rp.downed,
           });
+
+          // Smoothly interpolate & animate up to 3 remote squad fighters per teammate
+          for (const sq of rp.squadUnits.values()) {
+            const spx = sq.curPos.x;
+            const spz = sq.curPos.z;
+            sq.curPos.lerp(sq.targetPos, 1 - Math.exp(-9 * dt));
+            let sDiff = sq.targetYaw - sq.curYaw;
+            while (sDiff > Math.PI) sDiff -= Math.PI * 2;
+            while (sDiff < -Math.PI) sDiff += Math.PI * 2;
+            sq.curYaw += sDiff * (1 - Math.exp(-10 * dt));
+            const sSpd = Math.hypot(sq.curPos.x - spx, sq.curPos.z - spz) / Math.max(0.016, dt);
+            if (sSpd > 0.25) sq.walkPhase += sSpd * dt * 2.1;
+            const sqFlying = getSquadClassMultipliers(sq.role).isFlying;
+            sq.rig.root.position.copy(sq.curPos);
+            sq.rig.root.rotation.y = sq.curYaw;
+            sq.rig.update({
+              moveSpeed: sSpd,
+              walkPhase: sq.walkPhase,
+              isSwimming: false,
+              isGrounded: !sqFlying,
+              isGliding: false,
+              isFlying: sqFlying,
+              isHovering: sqFlying,
+              attackProgress: 0,
+              hitFlash: 0,
+              squashY: 1,
+              time: elapsed,
+            });
+          }
+        }
+
+        // Hold [E] for 1.5s within 4.4m to revive a downed teammate (40% max HP)
+        if (!localDowned && allowLocalControls && nearestDownedPeer) {
+          if (reviveTargetId !== nearestDownedPeer.playerId) {
+            reviveTargetId = nearestDownedPeer.playerId;
+            reviveProgress = 0;
+          }
+          const revStep = stepTeammateRevive(reviveProgress, dt, keys.has('KeyE'), true);
+          reviveProgress = revStep.progress;
+          reviveHudState = {
+            targetName: nearestDownedPeer.name,
+            progress: reviveProgress,
+            inRange: true,
+          };
+          if (revStep.completed) {
+            const restoredHp = computeRevivedHp(nearestDownedPeer.maxHp);
+            mqttClient.publishEvent({
+              type: 'player_revive',
+              fromId: mqttClient.playerId,
+              targetPlayerId: nearestDownedPeer.playerId,
+              hp: restoredHp,
+              ts: Date.now(),
+            });
+            nearestDownedPeer.downed = false;
+            nearestDownedPeer.hp = restoredHp;
+            reviveTargetId = null;
+            reviveProgress = 0;
+            reviveHudState = null;
+            soundEngine.play('pickup');
+            spawnParticles(
+              nearestDownedPeer.curPos.clone().add(new THREE.Vector3(0, 1.2, 0)),
+              18,
+              '#4ade80',
+              4.6,
+              0.9
+            );
+            showToast(`💚 Вы подняли ${nearestDownedPeer.name}!`, 2.6);
+          }
+        } else {
+          reviveTargetId = null;
+          reviveProgress = 0;
+        }
+
+        // Host authoritative ~8 Hz world snapshot broadcast
+        const isHostNow = mqttSnapshotRef.current?.isHost ?? false;
+        if (isHostNow && adventureLayer && !adventureOutcomeRef.current) {
+          const nowMs = performance.now();
+          if (forceWorldSnapPush || nowMs - lastWorldSnapSentAt >= COOP_SNAPSHOT_INTERVAL_MS) {
+            lastWorldSnapSentAt = nowMs;
+            forceWorldSnapPush = false;
+            worldSnapSeq += 1;
+            mqttClient.publishWorldSnapshot(adventureLayer.exportWorldSnapshot(worldSnapSeq));
+          }
+        }
+
+        // Shared team-wipe detection (or lone downed player whose teammates disconnected)
+        if (!adventureOutcomeRef.current) {
+          const allDowned = areAllCoopPlayersDowned(
+            true,
+            localDowned,
+            state.needs.hp,
+            getRemotePeerVitals()
+          );
+          if (allDowned && (isHostNow || remotePeers.size === 0)) {
+            if (isHostNow) {
+              broadcastSharedOutcome('defeat');
+            }
+            triggerAdventureOutcome('defeat');
+          }
         }
       }
 
@@ -2652,7 +3150,7 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
             onScreen,
             angleDeg,
             distance: dist,
-            isDowned: rp.hp <= 0,
+            isDowned: rp.downed || rp.hp <= 0,
           });
         }
 
@@ -2795,26 +3293,136 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
                     name: snap.playerName,
                     isHost: snap.hostId === snap.playerId,
                     isLocal: true,
+                    isDowned: localDowned,
                   },
                   ...snap.peers.map((p) => ({
                     playerId: p.playerId,
                     name: p.meta.name,
                     isHost: snap.hostId === p.playerId,
                     isLocal: false,
+                    isDowned: Boolean(p.state?.downed || (p.state && p.state.hp <= 0)),
                   })),
                 ],
                 chatMessages: snap.chatMessages,
               }
             : null,
+          isLocalDowned: localDowned,
+          reviveHud: reviveHudState,
         });
       }
     });
 
-    // Listen to MQTT world events (e.g. remote projectiles)
-    const _unusedEventHandler: ((ev: MqttWorldEvent) => void) | null = null;
-    void _unusedEventHandler;
+    // Subscribe to MQTT world events & host snapshots for full co-op synchronization
+    if (mqttClient) {
+      mqttClient.setCallbacks({
+        onWorldEvent: (ev: MqttWorldEvent) => {
+          if (adventureOutcomeRef.current) return;
+          if (ev.type === 'attack_melee') {
+            const rp = remotePeers.get(ev.fromId);
+            if (rp) {
+              rp.attackAnimTimer = 0.42;
+              rp.slashTimer = 0.24;
+              rp.slashArc.position.set(ev.x, ev.y + 1.05, ev.z);
+              rp.slashArc.rotation.y = ev.rotY;
+              rp.slashArc.visible = true;
+            }
+            spawnParticles(new THREE.Vector3(ev.x, ev.y + 1.1, ev.z), 6, '#38bdf8', 3.8, 0.7);
+          } else if (ev.type === 'throw_projectile') {
+            fireProjectile(
+              new THREE.Vector3(ev.ox, ev.oy, ev.oz),
+              new THREE.Vector3(ev.vx, ev.vy, ev.vz),
+              0,
+              'remote_ally',
+              ev.gravity
+            );
+          } else if (ev.type === 'enemy_projectile') {
+            if (!(mqttSnapshotRef.current?.isHost ?? true)) {
+              fireProjectile(
+                new THREE.Vector3(ev.ox, ev.oy, ev.oz),
+                new THREE.Vector3(ev.vx, ev.vy, ev.vz),
+                ev.damage,
+                'enemy',
+                ev.gravity
+              );
+            }
+          } else if (ev.type === 'player_hit') {
+            if (ev.targetPlayerId === mqttClient.playerId) {
+              damagePlayer(ev.damage, ev.attackKind ?? 'melee');
+              if (ev.stunSec && ev.stunSec > 0 && !localDowned && !state.isGuarding && state.playerStunImmunityTimer <= 0) {
+                const dur = Math.max(0.4, Math.min(2.2, ev.stunSec));
+                state.playerStunTimer = Math.max(state.playerStunTimer, dur);
+                state.playerStunImmunityTimer = dur + 1.6;
+                spawnFloatingDamage(playerPos, `ОГЛУШЁН (${dur.toFixed(1)}с)`, '#fde047');
+              }
+              if (ev.poisonSec && ev.poisonSec > 0 && !localDowned && !state.isGuarding) {
+                poisonState = applyPoisonEffect(poisonState, ev.poisonSec, 4.5);
+                state.playerPoisonTimer = poisonState.remainingSec;
+                showToast('☠ Вы отравлены ядом! Используйте еду [C] для лечения!', 2.6);
+              }
+            }
+          } else if (ev.type === 'enemy_hit' || ev.type === 'boss_hit' || ev.type === 'structure_hit') {
+            if (mqttSnapshotRef.current?.isHost && adventureLayer) {
+              if (adventureLayer.applyRemoteHitEvent(ev)) {
+                forceWorldSnapPush = true;
+              }
+            }
+          } else if (ev.type === 'objective_action') {
+            if (mqttSnapshotRef.current?.isHost && adventureLayer) {
+              const actorPeer = remotePeers.get(ev.fromId);
+              const actorPos = actorPeer ? { x: actorPeer.curPos.x, z: actorPeer.curPos.z } : undefined;
+              if (adventureLayer.applyRemoteObjectiveAction(ev.action, ev.targetId, actorPos)) {
+                forceWorldSnapPush = true;
+              }
+            }
+          } else if (ev.type === 'player_downed') {
+            const rp = remotePeers.get(ev.fromId);
+            if (rp) {
+              rp.downed = true;
+              rp.hp = 0;
+              showToast(`⚠ ${rp.name} ранен! Подойдите и удерживайте [E] (1.5с) для подъёма!`, 3.4);
+            }
+          } else if (ev.type === 'player_revive') {
+            if (ev.targetPlayerId === mqttClient.playerId && localDowned) {
+              const restored = Math.max(
+                1,
+                Math.min(
+                  metricsRef.current.derived.maxHp,
+                  ev.hp ?? computeRevivedHp(metricsRef.current.derived.maxHp)
+                )
+              );
+              localDowned = false;
+              state.needs.hp = restored;
+              state.cursorFree = false;
+              soundEngine.play('pickup');
+              spawnParticles(playerPos.clone().add(new THREE.Vector3(0, 1.2, 0)), 18, '#4ade80', 4.6, 0.9);
+              spawnFloatingDamage(playerPos, `+${restored} HP (ПОДЪЁМ)`, '#4ade80');
+              showToast('💚 Напарник поднял вас на ноги!', 2.8);
+            } else {
+              const rp = remotePeers.get(ev.targetPlayerId);
+              if (rp) {
+                rp.downed = false;
+                rp.hp = Math.max(1, ev.hp ?? computeRevivedHp(rp.maxHp));
+                spawnParticles(rp.curPos.clone().add(new THREE.Vector3(0, 1.2, 0)), 12, '#4ade80', 4.0, 0.8);
+              }
+            }
+          } else if (ev.type === 'quest_outcome') {
+            adventureLayer?.applySharedOutcome({
+              status: ev.status,
+              relics: ev.relics,
+              capturedCreatures: ev.capturedCreatures,
+              planetConquered: ev.planetConquered,
+            });
+            triggerAdventureOutcome(ev.status);
+          }
+        },
+        onWorldSnapshot: (snap: MqttWorldSnapshot) => {
+          adventureLayer?.applyWorldSnapshot(snap);
+        },
+      });
+    }
 
     return () => {
+      mqttClient?.setCallbacks({ onWorldEvent: undefined, onWorldSnapshot: undefined });
       loop.stop();
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
@@ -2829,7 +3437,8 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
       adventureLayer?.dispose();
       playerRig.dispose();
       allies.forEach((a) => a.rig.dispose());
-      remotePeers.forEach((rp) => rp.rig.dispose());
+      remotePeers.forEach((rp) => disposeRemotePeer(rp));
+      scene.remove(localDownedRing);
       particleGeo.dispose();
       particleMat.dispose();
       shieldDomeGeo.dispose();
@@ -2844,6 +3453,10 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
       projPlayerMat.dispose();
       projAllyMat.dispose();
       projEnemyMat.dispose();
+      remoteSlashGeo.dispose();
+      remoteSlashMat.dispose();
+      downedBeaconGeo.dispose();
+      downedBeaconMat.dispose();
       renderer.dispose();
       if (canvasEl.parentNode === container) {
         container.removeChild(canvasEl);
@@ -2893,6 +3506,7 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
         onToggleCombatStance={() => actionsRef.current.toggleCombatStance()}
         onIssueTacticalOrder={(kind) => actionsRef.current.issueTacticalOrder(kind)}
         onEvacuateAdventure={(status) => actionsRef.current.evacuate(status)}
+        onAbandonDefeat={() => actionsRef.current.abandonDefeat()}
         onExitToPolygon={onExitToPolygon}
         onSendCoopChat={(txt) => actionsRef.current.sendCoopChat(txt)}
         onTouchJoystick={(x, y) => {
