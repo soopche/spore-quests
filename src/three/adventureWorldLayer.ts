@@ -234,6 +234,7 @@ export interface AdventureLayerCallbacks {
     relics: string[];
     capturedCreatures: string[];
     planetConquered: boolean;
+    bossDefeated: boolean;
   }) => void;
 }
 
@@ -2408,6 +2409,7 @@ export function createAdventureWorldLayer(
       relics: [...relics],
       capturedCreatures: [...capturedCreatures],
       planetConquered,
+      bossDefeated: bossDefeatedFlag,
     });
   };
 
@@ -5072,16 +5074,17 @@ export function createAdventureWorldLayer(
       } else if (planet.questType === 'safari_capture') {
         objProg = capturedCreatures.length;
         objTarget = safariList.length;
-        objLabel = objectiveCompleted
-          ? 'Образцы собраны · К кораблю [E]'
-          : `Поймано редких видов: ${capturedCreatures.length}/${safariList.length}`;
+        objLabel = `Поймано редких видов: ${capturedCreatures.length}/${safariList.length}`;
+      }
+      if (objectiveCompleted) {
+        objLabel = 'Цель выполнена! Вернитесь к кораблю [E]';
       }
 
       let ctxHint: string | null = null;
       if (nearDropship) {
         ctxHint = objectiveCompleted
-          ? 'E — Вернуться на орбиту (Победа!)'
-          : 'E — Вернуться на орбиту / Эвакуация';
+          ? '[E] Улететь в космос (Завершить миссию)'
+          : '[E] Эвакуация';
       } else if (
         lightAltars.some(
           (a) =>
@@ -5367,6 +5370,7 @@ export function createAdventureWorldLayer(
         relics: [...relics],
         capturedCreatures: [...capturedCreatures],
         planetConquered,
+        bossDefeated: bossDefeatedFlag,
         activatedIds,
         ...(planet.risingLava ? { lavaElapsedSec: r2(lastHostElapsed) } : {}),
         relicUnlocked,
@@ -5407,8 +5411,13 @@ export function createAdventureWorldLayer(
         planetConquered = true;
         flagRig?.setConqueredColor(playerPrimaryColor);
       }
-      if (snap.objectiveCompleted) {
+      if (snap.bossDefeated) {
+        bossDefeatedFlag = true;
+      }
+      if (snap.objectiveCompleted && !objectiveCompleted) {
         objectiveCompleted = true;
+        cb.showToast('Цель выполнена! Вернитесь к кораблю [E]', 4.4);
+        soundEngine.play('dna');
       }
       if (typeof snap.relicUnlocked === 'boolean' && snap.relicUnlocked !== relicUnlocked) {
         relicUnlocked = snap.relicUnlocked;

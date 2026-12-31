@@ -295,11 +295,12 @@ test('Part 2 protocol parses downed state, seal_valve, player_hit, enemy_project
       planetKey: 'p08_magma_caldera',
       seq: 22,
       ts: 1700000003000,
-      objectiveCompleted: false,
+      objectiveCompleted: true,
       kills: 4,
-      relics: [],
+      relics: ['Сердце Магмы'],
       capturedCreatures: [],
       planetConquered: false,
+      bossDefeated: true,
       lavaElapsedSec: 47.5,
       relicUnlocked: true,
       bossesAwakened: true,
@@ -345,6 +346,9 @@ test('Part 2 protocol parses downed state, seal_valve, player_hit, enemy_project
     })
   );
   assert.ok(snap);
+  assert.equal(snap.objectiveCompleted, true);
+  assert.equal(snap.bossDefeated, true);
+  assert.deepEqual(snap.relics, ['Сердце Магмы']);
   assert.equal(snap.lavaElapsedSec, 47.5);
   assert.equal(snap.relicUnlocked, true);
   assert.equal(snap.bossesAwakened, true);

@@ -295,6 +295,7 @@ export interface MqttWorldSnapshot {
   relics: string[];
   capturedCreatures: string[];
   planetConquered: boolean;
+  bossDefeated?: boolean;
   activatedIds?: string[];
   lavaElapsedSec?: number;
   relicUnlocked?: boolean;
@@ -927,6 +928,7 @@ export function parseWorldSnapshotMessage(raw: string): MqttWorldSnapshot | null
       relics: cleanShortStringList(obj.relics, 12, 48),
       capturedCreatures: cleanShortStringList(obj.capturedCreatures, 12, 48),
       planetConquered: Boolean(obj.planetConquered),
+      ...(typeof obj.bossDefeated === 'boolean' ? { bossDefeated: obj.bossDefeated } : {}),
       ...(Array.isArray(obj.activatedIds)
         ? { activatedIds: cleanShortStringList(obj.activatedIds, 64, 48) }
         : {}),

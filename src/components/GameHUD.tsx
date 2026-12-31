@@ -10,7 +10,6 @@ import {
   MousePointer,
   Pause,
   Play,
-  Rocket,
   Send,
   Settings,
   Sliders,
@@ -758,19 +757,14 @@ export const GameHUD: React.FC<GameHUDProps> = ({
           {adventureHud.objectiveCompleted && (
             <div
               data-testid="adventure-victory-banner"
-              className="pointer-events-auto rounded-xl bg-emerald-950/95 border border-emerald-400/75 px-3 py-2 shadow-2xl flex items-center justify-between gap-2"
+              className="pointer-events-none rounded-xl bg-emerald-950/95 border border-emerald-400/75 px-3 py-1.5 shadow-2xl flex items-center justify-between gap-2"
             >
               <span className="text-[11px] font-extrabold text-emerald-200">
-                Миссия выполнена! Вернитесь к кораблю [E]
+                Цель выполнена! Вернитесь к кораблю [E]
               </span>
-              <button
-                type="button"
-                data-testid="adventure-instant-orbit-btn"
-                onClick={() => onEvacuateAdventure('victory')}
-                className="rounded-lg bg-emerald-400 hover:bg-emerald-300 px-2.5 py-1 text-[11px] font-extrabold text-slate-950 cursor-pointer shrink-0"
-              >
-                На орбиту сейчас
-              </button>
+              <span className="font-mono-num text-[10px] font-bold text-emerald-300 shrink-0">
+                {adventureHud.distToDropship}м
+              </span>
             </div>
           )}
         </div>
@@ -1018,20 +1012,11 @@ export const GameHUD: React.FC<GameHUDProps> = ({
         )}
       </div>
 
-      {/* TOP-RIGHT BAR: Return to Orbit + Co-op Room + Cursor + Fullscreen + Settings + Pause */}
+      {/* TOP-RIGHT BAR: Co-op Room + Cursor + Fullscreen + Settings + Pause */}
       <div
         data-testid="hud-top-right-bar"
         className="pointer-events-auto fixed top-2.5 right-2.5 sm:top-3 sm:right-3 z-20 flex items-center gap-1 flex-wrap justify-end max-w-[calc(100vw-170px)] sm:max-w-none"
       >
-        <button
-          type="button"
-          data-testid="adventure-evac-btn"
-          onClick={() => onEvacuateAdventure(adventureHud?.objectiveCompleted ? 'victory' : 'evacuated')}
-          className="flex items-center gap-1 rounded-xl bg-sky-950/94 hover:bg-sky-900 border border-sky-400/60 px-2.5 py-1.5 text-[11px] font-extrabold text-sky-100 shadow-lg cursor-pointer transition"
-        >
-          <Rocket className="w-3.5 h-3.5 shrink-0 text-sky-300" />
-          <span>{adventureHud?.objectiveCompleted ? 'На орбиту (Победа)' : 'На орбиту'}</span>
-        </button>
 
         {isLocalPolygonTest && onExitToPolygon && (
           <button

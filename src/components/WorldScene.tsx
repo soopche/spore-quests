@@ -1128,15 +1128,21 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
             ts: Date.now(),
           });
         },
-        onObjectiveCompleted: (summary) => {
+        onObjectiveCompleted: () => {
+          // Never auto-eject on objective completion (solo or co-op):
+          // immediately sync objectiveCompleted + trophies via world/snapshot so players
+          // can stay, finish remaining enemies, and depart independently at the dropship [E].
           if (
             isCoopActiveRef.current &&
             mqttClient &&
             (mqttSnapshotRef.current?.isHost ?? false) &&
+            adventureLayer &&
             !adventureOutcomeRef.current
           ) {
-            broadcastSharedOutcome('victory', summary);
-            triggerAdventureOutcome('victory');
+            forceWorldSnapPush = true;
+            lastWorldSnapSentAt = performance.now();
+            worldSnapSeq += 1;
+            mqttClient.publishWorldSnapshot(adventureLayer.exportWorldSnapshot(worldSnapSeq));
           }
         },
       },
@@ -1567,17 +1573,15 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
       if (adventureLayer) {
         const res = adventureLayer.tryInteract(playerPos);
         if (res.evacuateStatus) {
+          // Independent departure at the dropship [E]: if host departs, flush latest world/snapshot
+          // first so remaining teammates keep objectiveCompleted & trophies upon automatic host handover.
           if (
-            res.evacuateStatus === 'victory' &&
             isCoopActiveRef.current &&
+            mqttClient &&
             (mqttSnapshotRef.current?.isHost ?? false)
           ) {
-            const hudNow = adventureLayer.getHudSnapshot(playerPos, playerYaw);
-            broadcastSharedOutcome('victory', {
-              relics: hudNow.relics,
-              capturedCreatures: hudNow.capturedCreatures,
-              planetConquered: hudNow.planetConquered,
-            });
+            worldSnapSeq += 1;
+            mqttClient.publishWorldSnapshot(adventureLayer.exportWorldSnapshot(worldSnapSeq));
           }
           triggerAdventureOutcome(res.evacuateStatus);
         }
@@ -3412,7 +3416,12 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
               capturedCreatures: ev.capturedCreatures,
               planetConquered: ev.planetConquered,
             });
-            triggerAdventureOutcome(ev.status);
+            // Only party defeat triggers immediate shared exit; victory stays on planet until dropship [E]
+            if (ev.status === 'defeat') {
+              triggerAdventureOutcome('defeat');
+            } else {
+              showToast('Цель выполнена! Вернитесь к кораблю [E]', 4.2);
+            }
           }
         },
         onWorldSnapshot: (snap: MqttWorldSnapshot) => {

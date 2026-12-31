@@ -193,30 +193,59 @@ export function buildDropshipRig(primaryHex: string, accentHex = '#38bdf8'): Dro
   evacRing.position.y = 0.16;
   root.add(evacRing);
 
-  const beaconBeam = new THREE.Mesh(
-    trackGeo(new THREE.CylinderGeometry(0.32, 0.9, 14, 12, 1, true)),
-    trackMat(
-      new THREE.MeshBasicMaterial({
-        color: accentHex,
-        transparent: true,
-        opacity: 0.16,
-        side: THREE.DoubleSide,
-        depthWrite: false,
-      })
-    )
+  const beaconOuterMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      color: '#34d399',
+      transparent: true,
+      opacity: 0.24,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    })
   );
-  beaconBeam.position.set(0, 10.5, 0);
+  const beaconCoreMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      color: '#a7f3d0',
+      transparent: true,
+      opacity: 0.42,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    })
+  );
+  const beaconBeam = new THREE.Mesh(
+    trackGeo(new THREE.CylinderGeometry(0.48, 1.35, 68, 12, 1, true)),
+    beaconOuterMat
+  );
+  beaconBeam.position.set(0, 36, 0);
+  beaconBeam.castShadow = false;
+  beaconBeam.receiveShadow = false;
+  beaconBeam.visible = false;
   root.add(beaconBeam);
+
+  const beaconCore = new THREE.Mesh(
+    trackGeo(new THREE.CylinderGeometry(0.16, 0.42, 68, 10, 1, true)),
+    beaconCoreMat
+  );
+  beaconCore.position.set(0, 36, 0);
+  beaconCore.castShadow = false;
+  beaconCore.receiveShadow = false;
+  beaconCore.visible = false;
+  root.add(beaconCore);
 
   const update = (elapsed: number, missionComplete: boolean) => {
     const targetColor = missionComplete ? '#34d399' : accentHex;
     glowMat.color.set(targetColor);
     glowMat.emissive.set(targetColor);
-    glowMat.emissiveIntensity = missionComplete ? 1.85 + Math.sin(elapsed * 5) * 0.45 : 1.25 + Math.sin(elapsed * 2.5) * 0.2;
+    glowMat.emissiveIntensity = missionComplete
+      ? 1.9 + Math.sin(elapsed * 5) * 0.45
+      : 1.25 + Math.sin(elapsed * 2.5) * 0.2;
     evacRing.rotation.z = elapsed * (missionComplete ? 0.9 : 0.35);
-    const beamMat = beaconBeam.material as THREE.MeshBasicMaterial;
-    beamMat.color.set(targetColor);
-    beamMat.opacity = missionComplete ? 0.34 : 0.12;
+    beaconBeam.visible = missionComplete;
+    beaconCore.visible = missionComplete;
+    if (missionComplete) {
+      const pulse = 0.5 + 0.5 * Math.sin(elapsed * 3.8);
+      beaconOuterMat.opacity = 0.18 + pulse * 0.12;
+      beaconCoreMat.opacity = 0.34 + pulse * 0.18;
+    }
   };
 
   return { root, update, dispose };
