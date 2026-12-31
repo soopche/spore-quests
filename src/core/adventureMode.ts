@@ -887,6 +887,10 @@ export function buildAdventureResultPayload(
       : undefined;
 
   const echoedFoodCharges = params.mission.foodCharges ?? params.mission.rationLevel;
+  const hasRoomMeta =
+    typeof params.mission.room === 'string' && params.mission.room.trim().length > 0;
+  const hasPlayerName =
+    typeof params.mission.playerName === 'string' && params.mission.playerName.trim().length > 0;
 
   return {
     missionInstanceId: params.mission.missionInstanceId,
@@ -901,7 +905,27 @@ export function buildAdventureResultPayload(
     squadSurvivors,
     ...(echoedFoodCharges !== undefined ? { rationLevel: echoedFoodCharges } : {}),
     ...(nextClears !== undefined ? { clearCount: nextClears } : {}),
+    ...(hasRoomMeta ? { room: params.mission.room } : {}),
+    ...(hasRoomMeta || params.mission.isHost !== undefined
+      ? { isHost: Boolean(params.mission.isHost) }
+      : {}),
+    ...(hasPlayerName ? { playerName: params.mission.playerName } : {}),
   };
+}
+
+/**
+ * Computes a deterministic shared map seed for direct Polygon co-op testing so two players
+ * launching the same planet + difficulty in the same room generate identical terrain & layouts.
+ */
+export function computeCoopPolygonSeed(planetId: string, difficulty: number): number {
+  const safeDiff = Math.max(1, Math.min(10, Math.round(difficulty || 2)));
+  let hash = 2166136261 >>> 0;
+  const input = `${planetId.trim().toLowerCase()}::d${safeDiff}`;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 16777619) >>> 0;
+  }
+  return 10000 + (hash % 890000);
 }
 
 let devMissionCycleCounter = 0;

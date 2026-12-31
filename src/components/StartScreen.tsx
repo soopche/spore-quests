@@ -11,6 +11,8 @@ import {
   Sliders,
   Sparkles,
   Swords,
+  User,
+  Users,
 } from 'lucide-react';
 import { ADVENTURE_PLANET_IDS, loadAdventurePlanet } from '../adventures/planetRegistry';
 import { AdventurePlanetDefinition, AdventurePlanetId } from '../adventures/planetTypes';
@@ -35,6 +37,11 @@ import {
 import { DIET_LABELS } from '../core/partsCatalog';
 import { STAGE3_URL } from '../core/spaceBridge';
 import { computeCreatureStats } from '../core/stats';
+import {
+  generateTwoDigitRoomCode,
+  isValidTwoDigitRoomCode,
+  sanitizeTwoDigitRoomCode,
+} from '../net/mqttRoom';
 import { CreatureRig, buildCreatureRig } from '../three/creatureMesh';
 import {
   applyStudioEnvironment,
@@ -43,11 +50,20 @@ import {
   startPacedLoop,
 } from '../three/glUtils';
 
+export interface PolygonCoopConfig {
+  enabled: boolean;
+  roomCode: string;
+  playerName: string;
+  isHost: boolean;
+}
+
 interface StartScreenProps {
   heroSave: CreatureSaveData;
   difficulty: number;
   questProgress: QuestPolygonProgress;
+  coopConfig: PolygonCoopConfig;
   onChangeDifficulty: (next: number) => void;
+  onChangeCoopConfig: (next: PolygonCoopConfig) => void;
   onLaunchPlanet: (planet: AdventurePlanetDefinition) => void;
   onOpenBuilder: () => void;
   onUpgradeRation: () => void;
@@ -59,7 +75,9 @@ export const StartScreen: React.FC<StartScreenProps> = ({
   heroSave,
   difficulty,
   questProgress,
+  coopConfig,
   onChangeDifficulty,
+  onChangeCoopConfig,
   onLaunchPlanet,
   onOpenBuilder,
   onUpgradeRation,
@@ -235,7 +253,11 @@ export const StartScreen: React.FC<StartScreenProps> = ({
     void toggleFullscreenManually();
   };
 
+  const coopRoomValid = isValidTwoDigitRoomCode(coopConfig.roomCode);
+  const canLaunchInCurrentMode = !coopConfig.enabled || coopRoomValid;
+
   const handleSelectPlanet = (planet: AdventurePlanetDefinition) => {
+    if (!canLaunchInCurrentMode) return;
     setLaunchingId(planet.id);
     onLaunchPlanet(planet);
   };
@@ -355,6 +377,128 @@ export const StartScreen: React.FC<StartScreenProps> = ({
                 </button>
               ))}
             </div>
+          </div>
+
+          {/* Compact Solo / MQTT Co-op Switcher for Direct Polygon Testing */}
+          <div
+            data-testid="polygon-coop-panel"
+            className="rounded-2xl border border-teal-200/15 bg-[#081b20]/95 p-3 flex flex-col gap-2.5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div
+                role="group"
+                aria-label="Режим высадки"
+                className="inline-flex items-center rounded-xl bg-[#051216] border border-teal-200/15 p-1 gap-1"
+              >
+                <button
+                  type="button"
+                  data-testid="polygon-mode-solo"
+                  onClick={() => onChangeCoopConfig({ ...coopConfig, enabled: false })}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                    !coopConfig.enabled
+                      ? 'bg-amber-400 text-slate-950 shadow-sm'
+                      : 'text-teal-100/80 hover:bg-teal-950/80'
+                  }`}
+                >
+                  <User className="w-3.5 h-3.5" />
+                  <span>Одиночная</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="polygon-mode-coop"
+                  onClick={() => onChangeCoopConfig({ ...coopConfig, enabled: true })}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                    coopConfig.enabled
+                      ? 'bg-sky-400 text-slate-950 shadow-sm'
+                      : 'text-teal-100/80 hover:bg-teal-950/80'
+                  }`}
+                >
+                  <Users className="w-3.5 h-3.5" />
+                  <span>Кооператив (MQTT)</span>
+                </button>
+              </div>
+
+              {coopConfig.enabled ? (
+                <span
+                  data-testid="polygon-coop-status"
+                  className={`text-[11px] font-semibold px-2.5 py-1 rounded-lg border ${
+                    coopRoomValid
+                      ? 'bg-sky-500/15 border-sky-400/40 text-sky-200'
+                      : 'bg-amber-500/15 border-amber-400/40 text-amber-200'
+                  }`}
+                >
+                  {coopRoomValid
+                    ? `Комната #${coopConfig.roomCode} · ${coopConfig.isHost ? 'Хост' : 'Вход'} · общий seed планеты`
+                    : 'Создайте комнату или введите 2-значный код (10–99)'}
+                </span>
+              ) : (
+                <span className="text-[11px] text-teal-200/70">
+                  Локальная тестовая высадка на любую из 12 планет
+                </span>
+              )}
+            </div>
+
+            {coopConfig.enabled && (
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end">
+                <label className="sm:col-span-4 flex flex-col gap-1">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-teal-200/75">
+                    Имя игрока
+                  </span>
+                  <input
+                    type="text"
+                    maxLength={26}
+                    data-testid="polygon-coop-name"
+                    value={coopConfig.playerName}
+                    onChange={(e) =>
+                      onChangeCoopConfig({ ...coopConfig, playerName: e.target.value })
+                    }
+                    placeholder="Исследователь"
+                    className="rounded-xl bg-[#051216] border border-teal-200/20 focus:border-sky-400 focus:outline-none px-3 py-1.5 text-xs text-white"
+                  />
+                </label>
+
+                <label className="sm:col-span-3 flex flex-col gap-1">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-teal-200/75">
+                    Код комнаты (10–99)
+                  </span>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={2}
+                    data-testid="polygon-coop-room"
+                    value={coopConfig.roomCode}
+                    onChange={(e) => {
+                      const clean = sanitizeTwoDigitRoomCode(e.target.value);
+                      onChangeCoopConfig({
+                        ...coopConfig,
+                        roomCode: clean,
+                        isHost: false,
+                      });
+                    }}
+                    placeholder="42"
+                    className="rounded-xl bg-[#051216] border border-teal-200/20 focus:border-sky-400 focus:outline-none px-3 py-1.5 text-xs font-mono font-bold text-amber-300 tracking-wider"
+                  />
+                </label>
+
+                <div className="sm:col-span-5 flex items-center gap-2">
+                  <button
+                    type="button"
+                    data-testid="polygon-coop-create"
+                    onClick={() =>
+                      onChangeCoopConfig({
+                        ...coopConfig,
+                        roomCode: generateTwoDigitRoomCode(),
+                        isHost: true,
+                      })
+                    }
+                    className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl bg-sky-400 hover:bg-sky-300 text-slate-950 font-extrabold text-xs transition-colors cursor-pointer"
+                  >
+                    <Users className="w-3.5 h-3.5" />
+                    <span>Создать комнату (10–99)</span>
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
@@ -487,17 +631,28 @@ export const StartScreen: React.FC<StartScreenProps> = ({
                         </span>
                         <button
                           type="button"
-                          disabled={launchingId !== null}
+                          disabled={launchingId !== null || !canLaunchInCurrentMode}
                           onClick={() => handleSelectPlanet(planet)}
                           data-testid={`launch-planet-${planet.id}`}
-                          className={`shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border font-bold text-xs transition-colors cursor-pointer disabled:opacity-50 ${
+                          title={
+                            canLaunchInCurrentMode
+                              ? 'Высадиться на планету'
+                              : 'Укажите код комнаты (10–99) или создайте комнату для коопа'
+                          }
+                          className={`shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border font-bold text-xs transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                             isHardcore
                               ? 'bg-rose-500/20 hover:bg-amber-400 hover:text-slate-950 border-rose-300/45 hover:border-amber-300 text-rose-50'
                               : 'bg-teal-500/20 hover:bg-amber-400 hover:text-slate-950 border-teal-300/35 hover:border-amber-300 text-teal-50'
                           }`}
                         >
                           <Swords className="w-3.5 h-3.5" />
-                          <span>{isLaunching ? 'Высадка…' : 'Высадиться'}</span>
+                          <span>
+                            {isLaunching
+                              ? 'Высадка…'
+                              : coopConfig.enabled && coopRoomValid
+                                ? `Кооп #${coopConfig.roomCode}`
+                                : 'Высадиться'}
+                          </span>
                         </button>
                       </div>
                     </article>

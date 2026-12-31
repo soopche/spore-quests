@@ -140,12 +140,20 @@ export interface HudSnapshot {
   coopMarkers: CoopTeammateMarker[];
   coopRoom: {
     code: string;
+    planetKey?: string;
     isHost: boolean;
+    hostId?: string | null;
     playerCount: number;
     maxPlayers: number;
     status: string;
     brokerLabel?: string;
     pingMs?: number | null;
+    members?: Array<{
+      playerId: string;
+      name: string;
+      isHost: boolean;
+      isLocal: boolean;
+    }>;
     chatMessages: MqttChatMessage[];
   } | null;
 }
@@ -162,6 +170,7 @@ export interface GameHUDProps {
   autoAimEnabled: boolean;
   touchControlsEnabled: boolean;
   isLocalPolygonTest: boolean;
+  isCoopActive?: boolean;
   graphicsSettings: GraphicsSettings;
   onChangeGraphicsSettings: (next: GraphicsSettings) => void;
   onTogglePause: () => void;
@@ -204,6 +213,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
   autoAimEnabled,
   touchControlsEnabled,
   isLocalPolygonTest,
+  isCoopActive = false,
   graphicsSettings,
   onChangeGraphicsSettings,
   onTogglePause,
@@ -1043,19 +1053,98 @@ export const GameHUD: React.FC<GameHUDProps> = ({
           type="button"
           data-testid="hud-pause-btn"
           onClick={onTogglePause}
-          aria-label="Пауза"
-          title="Пауза (Esc)"
+          aria-label={isCoopActive ? 'Меню' : 'Пауза'}
+          title={isCoopActive ? 'Меню (Esc — мир не на паузе)' : 'Пауза (Esc)'}
           className="rounded-xl bg-[#0a1e24]/90 border border-white/15 p-1.5 text-stone-100 hover:bg-[#13323b] shadow-lg cursor-pointer"
         >
           <Pause className="w-3.5 h-3.5" />
         </button>
       </div>
 
+      {/* COMPACT CO-OP HUD PLATE (Room 10-99, Status, Ping, Allies on Planet with Host tag) */}
+      {!focusMode && hud.coopRoom && (
+        <div
+          data-testid="coop-hud-plate"
+          className="pointer-events-auto fixed top-12 right-3 z-20 w-[212px] rounded-xl bg-[#071820]/92 border border-sky-400/40 px-2.5 py-2 text-stone-100 shadow-xl space-y-1.5"
+        >
+          <div className="flex items-center justify-between gap-1.5 text-[10px]">
+            <div className="flex items-center gap-1.5 font-bold text-sky-100 min-w-0">
+              <span
+                className={`w-2 h-2 rounded-full shrink-0 ${
+                  hud.coopRoom.status === 'connected'
+                    ? 'bg-emerald-400'
+                    : hud.coopRoom.status === 'connecting' || hud.coopRoom.status === 'reconnecting'
+                      ? 'bg-amber-400 animate-pulse'
+                      : 'bg-rose-400'
+                }`}
+              />
+              <span className="truncate">
+                Комната <span className="font-mono-num text-amber-300">#{hud.coopRoom.code}</span>
+              </span>
+            </div>
+            <div className="flex items-center gap-1 font-mono-num text-[9px] text-sky-200/90 shrink-0">
+              <span>
+                {hud.coopRoom.status === 'connected'
+                  ? 'Онлайн'
+                  : hud.coopRoom.status === 'connecting'
+                    ? 'Подкл…'
+                    : hud.coopRoom.status === 'reconnecting'
+                      ? 'Повтор…'
+                      : 'Офлайн'}
+              </span>
+              {typeof hud.coopRoom.pingMs === 'number' && hud.coopRoom.status === 'connected' && (
+                <>
+                  <span className="opacity-40">·</span>
+                  <span className="text-emerald-300">{hud.coopRoom.pingMs}мс</span>
+                </>
+              )}
+            </div>
+          </div>
+
+          <div
+            data-testid="coop-hud-members"
+            className="space-y-0.5 border-t border-white/10 pt-1 text-[10px]"
+          >
+            {(hud.coopRoom.members && hud.coopRoom.members.length > 0
+              ? hud.coopRoom.members
+              : [
+                  {
+                    playerId: 'local',
+                    name: save.species,
+                    isHost: hud.coopRoom.isHost,
+                    isLocal: true,
+                  },
+                ]
+            ).map((member) => (
+              <div
+                key={member.playerId}
+                className="flex items-center justify-between gap-1.5 leading-tight"
+              >
+                <span
+                  className={`truncate ${
+                    member.isLocal ? 'font-bold text-white' : 'text-sky-100/90'
+                  }`}
+                >
+                  {member.name}
+                  {member.isLocal ? ' (Вы)' : ''}
+                </span>
+                {member.isHost && (
+                  <span className="shrink-0 inline-flex items-center gap-0.5 rounded bg-amber-400/20 border border-amber-300/50 px-1 py-0.2 text-[8px] font-extrabold uppercase text-amber-200">
+                    <Crown className="w-2.5 h-2.5" />
+                    Хост
+                  </span>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* CO-OP CHAT POPOVER (when mission.room is active) */}
       {coopPanelOpen && hud.coopRoom && !focusMode && gameState === 'playing' && (
         <div
           data-testid="coop-room-popover"
-          className="pointer-events-auto fixed top-12 right-3 z-30 w-[270px] rounded-xl bg-[#0a1e24]/96 border border-sky-400/45 p-3 text-stone-100 shadow-2xl space-y-2 text-[11px]"
+          className="pointer-events-auto fixed top-12 right-[232px] z-30 w-[264px] rounded-xl bg-[#0a1e24]/96 border border-sky-400/45 p-3 text-stone-100 shadow-2xl space-y-2 text-[11px]"
         >
           <div className="flex items-center justify-between border-b border-white/10 pb-1.5">
             <div>
@@ -1446,11 +1535,21 @@ export const GameHUD: React.FC<GameHUDProps> = ({
           className="pointer-events-auto fixed inset-0 z-40 bg-[#041016]/82 flex items-center justify-center p-4"
         >
           <div className="w-full max-w-sm rounded-2xl bg-[#091c22] border border-teal-400/35 p-5 text-stone-100 shadow-2xl space-y-4">
-            <div className="text-center">
+            <div className="text-center space-y-1">
               <div className="text-[11px] font-bold uppercase tracking-wider text-teal-300">
                 {adventureHud?.planetName ?? 'Планетный квест'}
               </div>
-              <h2 className="mt-1 font-display text-xl font-extrabold text-white">Пауза</h2>
+              <h2 className="font-display text-xl font-extrabold text-white">
+                {isCoopActive ? 'Меню высадки' : 'Пауза'}
+              </h2>
+              {isCoopActive && (
+                <div
+                  data-testid="coop-no-pause-badge"
+                  className="inline-block rounded-lg border border-sky-400/50 bg-sky-500/15 px-2.5 py-0.5 text-[10px] font-bold text-sky-200"
+                >
+                  Кооператив · мир не ставится на паузу
+                </div>
+              )}
             </div>
 
             <div className="rounded-xl bg-black/25 border border-white/10 p-3 text-[11px] text-stone-300 space-y-1">

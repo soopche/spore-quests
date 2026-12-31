@@ -100,6 +100,7 @@ import {
   MqttRoomSnapshot,
   MqttSquadUnitState,
   MqttWorldEvent,
+  isValidTwoDigitRoomCode,
 } from '../net/mqttRoom';
 import {
   AdventureAllyTargetRef,
@@ -227,6 +228,12 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
   const [adventureOutcome, setAdventureOutcome] = useState<AdventureToSpaceResult | null>(null);
   const [defeatEvacNotice, setDefeatEvacNotice] = useState<{ xpGained: number } | null>(null);
   const defeatRedirectTimerRef = useRef<number | null>(null);
+
+  const isCoopActive = Boolean(
+    mqttClient || (adventureMission.room && isValidTwoDigitRoomCode(adventureMission.room))
+  );
+  const isCoopActiveRef = useRef(isCoopActive);
+  isCoopActiveRef.current = isCoopActive;
 
   const metrics = useMemo(
     () =>
@@ -1534,8 +1541,12 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
       state.domeToastCd = Math.max(0, state.domeToastCd - dt);
       airDashCd = Math.max(0, airDashCd - dt);
 
+      // In co-op mode, simulation NEVER pauses when Esc menu or hint modals are open
+      const simPaused = !isCoopActiveRef.current && gameStateRef.current === 'paused';
+      const allowLocalControls = gameStateRef.current === 'playing' && !adventureOutcomeRef.current;
+
       // Hero-only gradual healing ration HoT tick
-      if (gameStateRef.current === 'playing' && !adventureOutcomeRef.current && rationState.activeTimer > 0) {
+      if (!simPaused && !adventureOutcomeRef.current && rationState.activeTimer > 0) {
         const healStep = stepHealingRation(rationState, dt);
         rationState = healStep.next;
         if (healStep.healAmount > 0 && state.needs.hp > 0) {
@@ -1549,7 +1560,7 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
       }
 
       // Venom DoT tick (spiders / venomous serpents)
-      if (poisonState.remainingSec > 0 && gameStateRef.current === 'playing' && !adventureOutcomeRef.current) {
+      if (poisonState.remainingSec > 0 && !simPaused && !adventureOutcomeRef.current) {
         const pStep = stepPoisonEffect(poisonState, dt);
         poisonState = pStep.next;
         state.playerPoisonTimer = poisonState.remainingSec;
@@ -1569,15 +1580,19 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
         poisonDamageAccum = 0;
       }
 
-      if (gameStateRef.current === 'paused' || adventureOutcomeRef.current) {
+      if (simPaused || adventureOutcomeRef.current) {
         renderer.render(scene, camera);
         return;
+      }
+
+      if (!allowLocalControls && keys.size > 0) {
+        clearInputs();
       }
 
       // 1. HERO INPUT, MOVEMENT, JUMP, GRAVITY & 5-TYPE WING/JETPACK FLIGHT
       let moveF = 0;
       let moveR = 0;
-      if (state.playerStunTimer <= 0) {
+      if (allowLocalControls && state.playerStunTimer <= 0) {
         if (keys.has('KeyW') || keys.has('ArrowUp')) moveF += 1;
         if (keys.has('KeyS') || keys.has('ArrowDown')) moveF -= 1;
         if (keys.has('KeyD') || keys.has('ArrowRight')) moveR += 1;
@@ -1586,12 +1601,14 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
         moveR += touchInputRef.current.joyX;
       }
 
-      const wantSprint = (keys.has('ShiftLeft') || keys.has('ShiftRight')) && state.needs.stamina > 6;
+      const wantSprint =
+        allowLocalControls &&
+        (keys.has('ShiftLeft') || keys.has('ShiftRight')) &&
+        state.needs.stamina > 6;
       const wantDive =
-        keys.has('ControlLeft') ||
-        keys.has('ControlRight') ||
-        keys.has('ShiftLeft');
-      const wantRise = keys.has('Space') || touchInputRef.current.riseHeld;
+        allowLocalControls &&
+        (keys.has('ControlLeft') || keys.has('ControlRight') || keys.has('ShiftLeft'));
+      const wantRise = allowLocalControls && (keys.has('Space') || touchInputRef.current.riseHeld);
 
       if (touchInputRef.current.guardHeld) {
         triggerGuard();
@@ -2764,12 +2781,28 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
           coopRoom: snap
             ? {
                 code: snap.roomCode,
+                planetKey: snap.planetKey,
                 isHost: snap.isHost,
+                hostId: snap.hostId,
                 playerCount: snap.playerCount,
                 maxPlayers: snap.maxPlayers,
                 status: snap.status,
                 brokerLabel: snap.brokerLabel,
                 pingMs: snap.pingMs,
+                members: [
+                  {
+                    playerId: snap.playerId,
+                    name: snap.playerName,
+                    isHost: snap.hostId === snap.playerId,
+                    isLocal: true,
+                  },
+                  ...snap.peers.map((p) => ({
+                    playerId: p.playerId,
+                    name: p.meta.name,
+                    isHost: snap.hostId === p.playerId,
+                    isLocal: false,
+                  })),
+                ],
                 chatMessages: snap.chatMessages,
               }
             : null,
@@ -2834,6 +2867,7 @@ export const WorldScene: React.FC<WorldSceneProps> = ({
         autoAimEnabled={autoAimEnabled}
         touchControlsEnabled={touchControlsEnabled}
         isLocalPolygonTest={Boolean(adventureMission.isLocalDevTest)}
+        isCoopActive={isCoopActive}
         graphicsSettings={graphicsSettings}
         onChangeGraphicsSettings={handleChangeGraphics}
         onTogglePause={() => setGameState((g) => (g === 'playing' ? 'paused' : 'playing'))}

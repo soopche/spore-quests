@@ -362,7 +362,10 @@ test('progression, graphicsSettings, multiplayerTypes, audio distance gain, and 
   assert.equal(sanitizeTwoDigitRoomCode('42'), '42');
   assert.equal(isValidTwoDigitRoomCode('42'), true);
   assert.equal(isValidTwoDigitRoomCode('05'), false);
-  assert.equal(buildMqttTopic('42', 'events'), `${MQTT_TOPIC_PREFIX}/room-42/events`);
+  assert.equal(
+    buildMqttTopic('42', 'p01_lava_labyrinth', 'events'),
+    `${MQTT_TOPIC_PREFIX}/room/42/planet/p01_lava_labyrinth/events`
+  );
 
   // Audio attenuation
   assert.ok(computeAudioDistanceGain(2) > computeAudioDistanceGain(40));

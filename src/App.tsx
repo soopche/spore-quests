@@ -13,13 +13,15 @@ import {
   upgradeRationLevel,
 } from './adventures/questProgression';
 import { CreatureBuilder } from './components/CreatureBuilder';
-import { StartScreen } from './components/StartScreen';
+import { PolygonCoopConfig, StartScreen } from './components/StartScreen';
 import { WorldScene } from './components/WorldScene';
 import {
   buildAdventureTempSave,
+  computeCoopPolygonSeed,
   createRandomTestMission,
 } from './core/adventureMode';
 import { CreatureSaveData, createPresetSave } from './core/dnaContract';
+import { sanitizePlayerName } from './core/multiplayerTypes';
 import {
   STAGE3_URL,
   SpaceToAdventureMission,
@@ -29,7 +31,12 @@ import {
   loadAdventureSession,
   saveAdventureSession,
 } from './core/spaceBridge';
-import { MqttRoomClient, MqttRoomSnapshot } from './net/mqttRoom';
+import {
+  MqttRoomClient,
+  MqttRoomSnapshot,
+  isValidTwoDigitRoomCode,
+  normalizePlanetKey,
+} from './net/mqttRoom';
 
 type AppScreen = 'polygon' | 'editor' | 'adventure';
 
@@ -44,10 +51,16 @@ export function App() {
   const [heroSave, setHeroSave] = useState<CreatureSaveData>(() => createPresetSave('amphibian'));
   const [difficulty, setDifficulty] = useState<number>(2);
   const [questProgress, setQuestProgress] = useState<QuestPolygonProgress>(() => loadQuestProgress());
+  const [polygonCoop, setPolygonCoop] = useState<PolygonCoopConfig>(() => ({
+    enabled: false,
+    roomCode: '',
+    playerName: 'Исследователь',
+    isHost: true,
+  }));
   const [adventure, setAdventure] = useState<ActiveAdventureState | null>(null);
   const [bootMessage, setBootMessage] = useState<string | null>(null);
 
-  // Serverless MQTT co-op client (active ONLY when mission.room is provided)
+  // Serverless MQTT co-op client (auto-connects whenever mission.room is a valid 2-digit code 10..99)
   const mqttClientRef = useRef<MqttRoomClient | null>(null);
   const [mqttSnapshot, setMqttSnapshot] = useState<MqttRoomSnapshot | null>(null);
 
@@ -60,13 +73,21 @@ export function App() {
   }, []);
 
   const connectMqttForMission = useCallback(
-    (mission: SpaceToAdventureMission, tempSave: CreatureSaveData) => {
+    (
+      mission: SpaceToAdventureMission,
+      planet: AdventurePlanetDefinition,
+      tempSave: CreatureSaveData
+    ) => {
       disconnectMqtt();
-      if (!mission.room || !/^\d{2}$/.test(mission.room)) return;
+      if (!mission.room || !isValidTwoDigitRoomCode(mission.room)) return;
+      const planetKey = normalizePlanetKey(mission.planetTemplateId || planet.id || mission.planetId);
       const client = new MqttRoomClient(
         {
           roomCode: mission.room,
-          playerName: mission.playerName || tempSave.species,
+          planetKey,
+          planetId: mission.planetId || planet.id,
+          planetName: mission.planetName || planet.defaultPlanetName,
+          playerName: sanitizePlayerName(mission.playerName || tempSave.species),
           preferHost: Boolean(mission.isHost),
         },
         {
@@ -74,6 +95,7 @@ export function App() {
         }
       );
       mqttClientRef.current = client;
+      setMqttSnapshot(client.getSnapshot());
       void client.connect(tempSave);
     },
     [disconnectMqtt]
@@ -88,7 +110,7 @@ export function App() {
         if (persistInSession) {
           saveAdventureSession(mission);
         }
-        connectMqttForMission(mission, tempSave);
+        connectMqttForMission(mission, planet, tempSave);
         setAdventure({ mission, planet, tempSave });
         setScreen('adventure');
       } catch (err) {
@@ -162,20 +184,32 @@ export function App() {
 
   const handleLaunchFromPolygon = useCallback(
     (planet: AdventurePlanetDefinition) => {
+      const coopReady = polygonCoop.enabled && isValidTwoDigitRoomCode(polygonCoop.roomCode);
+      const sharedSeed = coopReady ? computeCoopPolygonSeed(planet.id, difficulty) : undefined;
       const mission = createRandomTestMission(heroSave, {
         planetTemplateId: planet.id,
         biome: planet.biome,
         questType: planet.questType,
+        seed: sharedSeed,
         difficulty,
         returnUrl: STAGE3_URL,
       });
+      mission.planetId = planet.id;
       mission.planetName = planet.defaultPlanetName;
       mission.gravity = planet.defaultGravity;
       mission.skyColor = planet.skyColor;
       mission.isLocalDevTest = true;
+      if (coopReady) {
+        mission.room = polygonCoop.roomCode;
+        mission.isHost = polygonCoop.isHost;
+        mission.playerName = sanitizePlayerName(polygonCoop.playerName || heroSave.species);
+      } else {
+        mission.room = null;
+        mission.isHost = false;
+      }
       void enterAdventureMission(mission, false);
     },
-    [difficulty, enterAdventureMission, heroSave]
+    [difficulty, enterAdventureMission, heroSave, polygonCoop]
   );
 
   const handleExitToPolygon = useCallback(() => {
@@ -268,7 +302,9 @@ export function App() {
       heroSave={heroSave}
       difficulty={difficulty}
       questProgress={questProgress}
+      coopConfig={polygonCoop}
       onChangeDifficulty={setDifficulty}
+      onChangeCoopConfig={setPolygonCoop}
       onLaunchPlanet={handleLaunchFromPolygon}
       onOpenBuilder={() => setScreen('editor')}
       onUpgradeRation={handleUpgradeRation}

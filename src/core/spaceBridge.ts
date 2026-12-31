@@ -87,6 +87,10 @@ export interface AdventureToSpaceResult {
   rationLevel?: 1 | 2 | 3;
   /** Optional updated clear count after this mission. */
   clearCount?: number;
+  /** Preserved co-op room metadata so Stage 3 restores the 2-digit room (10..99) on return. */
+  room?: string | null;
+  isHost?: boolean;
+  playerName?: string;
 }
 
 const VALID_BIOMES: AdventureBiome[] = ['lush', 'volcanic', 'ice', 'desert', 'toxic', 'crystal'];
