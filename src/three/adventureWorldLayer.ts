@@ -85,8 +85,8 @@ import {
 } from '../core/spaceBridge';
 import { soundEngine } from './audio';
 import { BossRig, buildBossRig } from './bossMesh';
-import { buildWildCreatureMesh } from './creatureMesh';
-import { buildDiverseEnemyMesh } from './enemyModels';
+import { buildDiverseEnemyMesh, buildSafariCreatureMesh } from './enemyModels';
+import { isSharedCreatureMaterial } from './creatureAnatomyKit';
 import {
   EnemyVisualKind,
   planPlanetRandomEncounters,
@@ -339,6 +339,7 @@ interface SafariRuntime {
   netYaw?: number;
   mesh: THREE.Group;
   ringMesh: THREE.Mesh;
+  updateAnim: (elapsed: number, speed: number, dazed: boolean) => void;
   dispose: () => void;
 }
 
@@ -395,24 +396,6 @@ const BIOME_RU_LABELS: Record<string, string> = {
   toxic: 'Кислотные болота',
   crystal: 'Кристальные шпили',
 };
-
-function disposeObject3D(root: THREE.Object3D): void {
-  const geos = new Set<THREE.BufferGeometry>();
-  const mats = new Set<THREE.Material>();
-  root.traverse((obj) => {
-    const mesh = obj as THREE.Mesh;
-    if (mesh.geometry) geos.add(mesh.geometry);
-    if (mesh.material) {
-      if (Array.isArray(mesh.material)) {
-        mesh.material.forEach((m) => mats.add(m));
-      } else {
-        mats.add(mesh.material);
-      }
-    }
-  });
-  geos.forEach((g) => g.dispose());
-  mats.forEach((m) => m.dispose());
-}
 
 export interface AdventureLookedHostile {
   id: string;
@@ -1709,7 +1692,7 @@ export function createAdventureWorldLayer(
       dropPartId: 'special_shell_armor',
       dropPartLabel: planet.relicName,
     };
-    const rig = buildBossRig(visualBossDef);
+    const rig = buildBossRig(visualBossDef, bs.specialty);
     rig.root.position.set(runtime.x, runtime.y, runtime.z);
     rig.root.visible = bossesAwakened;
     group.add(rig.root);
@@ -2019,7 +2002,7 @@ export function createAdventureWorldLayer(
       dispose: () => {
         group.remove(built.root);
         if (healBeamMesh) group.remove(healBeamMesh);
-        // Dispose per-enemy materials without touching shared geometries or cached textures
+        // Dispose only per-enemy non-shared materials (never dispose shared cached geometries/materials/textures)
         const sharedSet = new Set<THREE.Material>(extraMats);
         const matsToDispose = new Set<THREE.Material>();
         built.root.traverse((obj) => {
@@ -2027,9 +2010,9 @@ export function createAdventureWorldLayer(
           if (!m) return;
           if (Array.isArray(m)) {
             m.forEach((mat) => {
-              if (!sharedSet.has(mat)) matsToDispose.add(mat);
+              if (!sharedSet.has(mat) && !isSharedCreatureMaterial(mat)) matsToDispose.add(mat);
             });
-          } else if (!sharedSet.has(m)) {
+          } else if (!sharedSet.has(m) && !isSharedCreatureMaterial(m)) {
             matsToDispose.add(m);
           }
         });
@@ -2250,15 +2233,12 @@ export function createAdventureWorldLayer(
   const safariRingGeo = new THREE.RingGeometry(1.4, 1.85, 22);
   extraGeos.push(safariRingGeo);
   const safariList: SafariRuntime[] = planet.safariTargets.map((s) => {
-    const built = buildWildCreatureMesh('grazer', {
-      primary: planet.accentHex,
-      secondary: '#fef08a',
-    });
+    const built = buildSafariCreatureMesh(s.speciesName, s.accentColor || planet.accentHex);
     built.root.scale.setScalar(1.3);
     built.root.position.set(s.x, 0, s.z);
     group.add(built.root);
     const ringMat = new THREE.MeshBasicMaterial({
-      color: '#facc15',
+      color: s.accentColor || '#facc15',
       side: THREE.DoubleSide,
       transparent: true,
       opacity: 0.72,
@@ -2284,10 +2264,10 @@ export function createAdventureWorldLayer(
       wanderTimer: 2,
       mesh: built.root,
       ringMesh,
+      updateAnim: built.updateAnim,
       dispose: () => {
         group.remove(built.root);
         group.remove(ringMesh);
-        disposeObject3D(built.root);
       },
     };
   });
@@ -4189,11 +4169,16 @@ export function createAdventureWorldLayer(
             s.ringMesh.visible = false;
             continue;
           }
+          let safariMoveSpd = 0;
           if (s.netX !== undefined && s.netZ !== undefined) {
+            const prevX = s.x;
+            const prevZ = s.z;
             s.x += (s.netX - s.x) * netAlpha;
             s.z += (s.netZ - s.z) * netAlpha;
             if (s.netYaw !== undefined) s.yaw = lerpAngle(s.yaw, s.netYaw, netAlpha);
+            safariMoveSpd = Math.min(8.0, Math.hypot(s.x - prevX, s.z - prevZ) / Math.max(0.016, dt));
           }
+          s.updateAnim(elapsed, safariMoveSpd, s.dazed);
           s.mesh.visible = true;
           s.ringMesh.visible = true;
           const sy = getGroundHeightAt(s.x, s.z, 0);
@@ -4604,6 +4589,7 @@ export function createAdventureWorldLayer(
         s.x = moved.x;
         s.z = moved.z;
         s.yaw = moveAngle;
+        s.updateAnim(elapsed, spd, s.dazed);
         s.mesh.position.set(s.x, getGroundHeightAt(s.x, s.z, 0), s.z);
         s.mesh.rotation.y = s.yaw;
         s.ringMesh.position.set(s.x, s.mesh.position.y + 0.16, s.z);
